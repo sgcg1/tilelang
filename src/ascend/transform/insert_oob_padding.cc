@@ -45,6 +45,7 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/utils.h"
+#include "transform/common/pipeline_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -346,9 +347,28 @@ private:
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
     const bool is_task = op->attr_key == attr::kAscendTask;
+    const bool is_stage = op->attr_key == attr::kAscendStage;
     task_depth_ += is_task;
+    pipeline_depth_ += is_stage;
     Stmt stmt = Parent::VisitStmt_(op);
+    pipeline_depth_ -= is_stage;
     task_depth_ -= is_task;
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    const auto &annotations = op->annotations;
+    auto stages = GetPipelineNumStages(op);
+    bool pipelined = (stages && stages.value()->value > 0) ||
+                     annotations.count("tl_pipeline_stage");
+    if (auto value = annotations.Get("num_stages")) {
+      if (auto count = value->as<int64_t>()) {
+        pipelined = pipelined || *count > 0;
+      }
+    }
+    pipeline_depth_ += pipelined;
+    Stmt stmt = Parent::VisitStmt_(op);
+    pipeline_depth_ -= pipelined;
     return stmt;
   }
 
@@ -412,14 +432,22 @@ private:
 
     // Rebuild the copy call with clamped ranges when clamping shrank them.
     Stmt copy_stmt = GetRef<Stmt>(op);
-    if (bounded.clamped) {
-      int src_mask = NormalizeToAccessRegion(call->args[0]).access_mask;
-      int dst_mask = NormalizeToAccessRegion(call->args[1]).access_mask;
+    bool in_pipeline = pipeline_depth_ != 0 &&
+                       dma_path == ascend::DMAPath::kGMToUB;
+    if (bounded.clamped || in_pipeline) {
       Array<PrimExpr> new_args = call->args;
-      new_args.Set(0, MakeRegionCall(copy->src, bounded.src, src_mask));
-      new_args.Set(1, MakeRegionCall(copy->dst, bounded.dst, dst_mask));
+      if (bounded.clamped) {
+        int src_mask = NormalizeToAccessRegion(call->args[0]).access_mask;
+        int dst_mask = NormalizeToAccessRegion(call->args[1]).access_mask;
+        new_args.Set(0, MakeRegionCall(copy->src, bounded.src, src_mask));
+        new_args.Set(1, MakeRegionCall(copy->dst, bounded.dst, dst_mask));
+      }
+      auto annotations = call->annotations;
+      if (in_pipeline) {
+        annotations.Set(attr::kNDDMAInPipeline, Integer(1));
+      }
       copy_stmt =
-          Evaluate(Call(call->dtype, call->op, new_args, call->annotations));
+          Evaluate(Call(call->dtype, call->op, new_args, annotations));
     }
 
     // Keep every padding write with the copy that prepares this L1 tile.
@@ -450,6 +478,7 @@ private:
   }
 
   int task_depth_{0};
+  int pipeline_depth_{0};
   LayoutMap layout_map_;
   VarAxisMap mx_l1_k_axes_;
 };

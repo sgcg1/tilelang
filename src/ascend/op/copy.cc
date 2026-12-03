@@ -9,6 +9,8 @@
 
 #include "ascend/layout/ascend_layouts.h"
 #include "ascend/op/builtin.h"
+#include "ascend/target_utils.h"
+#include "ascend/transform/attr.h"
 #include "ascend_mte_plan.h"
 #include "backend/common/target_utils.h"
 #include "layout/layout.h"
@@ -23,6 +25,7 @@
 #include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,7 +99,8 @@ DataType GetBufferStorageDType(const Buffer &buf) {
 PrimExpr NormalizeFloat4ByteViewPtr(const Buffer &buf,
                                     const PrimExpr &fallback_ptr,
                                     const PrimExpr &logical_offset,
-                                    const PrimExpr &logical_extent) {
+                                    const PrimExpr &logical_extent,
+                                    int rw_mask = 1) {
   DataType storage_dtype = GetBufferStorageDType(buf);
   if (!buf->dtype.is_float4_e2m1fn() || storage_dtype.is_float4_e2m1fn()) {
     return fallback_ptr;
@@ -109,7 +113,7 @@ PrimExpr NormalizeFloat4ByteViewPtr(const Buffer &buf,
               {TypeAnnotation(DataType::Int(8)), buf->data,
                Float4StorageBytes(logical_offset, buf->dtype),
                Float4StorageBytes(logical_extent, buf->dtype),
-               make_const(DataType::Int(32), 1)});
+               make_const(DataType::Int(32), rw_mask)});
 }
 
 // Map float32 source (L0C) + destination dtype → quant_pre hardware mode.
@@ -404,6 +408,158 @@ BufferRegion GetL1ToL0SFSourceRegion(const AscendCopyNode &op,
 
 namespace {
 
+bool IsNDDMADataType(DataType dtype) {
+  int bits = dtype.bits();
+  return dtype.lanes() == 1 &&
+         (((dtype.is_int() || dtype.is_uint()) &&
+           (bits == 8 || bits == 16 || bits == 32)) ||
+          dtype.is_float16() || dtype.is_bfloat16() ||
+          (dtype.is_float() && bits == 32) || dtype.is_float8_e4m3fn() ||
+          dtype.is_float8_e8m0fnu() || dtype.is_float4_e2m1fn());
+}
+
+Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
+                             const Array<Range> &src_range,
+                             const Array<Range> &dst_range,
+                             arith::Analyzer *analyzer) {
+  auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
+  int elem_bits = op.src->dtype.bits();
+  bool packed = op.src->dtype.is_float4_e2m1fn();
+  int bytes = packed ? 1 : elem_bits / 8;
+  auto src_wide =
+      StridedLayout::FromBufferRange(op.src, src_range, elem_bits, true);
+  auto dst_wide =
+      StridedLayout::FromBufferRange(op.dst, dst_range, elem_bits, true);
+  auto wide = [](PrimExpr value) { return cast(DataType::Int(64), value); };
+  auto C = [](int64_t value) { return make_const(DataType::Int(64), value); };
+  auto constant = [&](const PrimExpr &expr, const char *field) {
+    PrimExpr simplified = analyzer->Simplify(expr);
+    const auto *value = simplified.as<IntImmNode>();
+    ICHECK(value) << "NDDMA requires a static " << field << ", got " << expr;
+    return value->value;
+  };
+  auto storage_modes = [&](const Buffer &buffer, const Array<Range> &ranges,
+                           const StridedLayout &layout) {
+    ICHECK(analyzer->CanProve(layout.offset >= C(0),
+                             arith::ProofStrength::kSymbolicBound))
+        << "NDDMA requires a nonnegative buffer offset";
+    if (packed) {
+      ICHECK(analyzer->CanProveEqual(FloorMod(layout.offset, C(2)), C(0)) &&
+             analyzer->CanProveEqual(
+                 FloorMod(wide(ranges.back()->min), C(2)), C(0)))
+          << "NDDMA packed FP4 offset must be byte-aligned";
+    }
+    std::vector<std::pair<int64_t, int64_t>> modes;
+    for (const Mode &mode : layout.modes) {
+      const Range &range = ranges[mode.axis];
+      ICHECK(analyzer->CanProve(
+          range->min >= 0 && wide(range->min) + wide(range->extent) <=
+                                 wide(buffer->shape[mode.axis]),
+          arith::ProofStrength::kSymbolicBound))
+          << "NDDMA slice exceeds buffer " << buffer->name << " on axis "
+          << mode.axis;
+      bool innermost = mode.axis == static_cast<int>(ranges.size()) - 1;
+      int64_t size = constant(mode.size, "axis length");
+      if (size == 1 && (!packed || !innermost)) {
+        continue;
+      }
+      int64_t stride = constant(mode.stride, "axis stride");
+      if (packed && innermost) {
+        ICHECK(size % 2 == 0 && stride == 1)
+            << "NDDMA packed FP4 needs whole contiguous pairs on the "
+               "innermost axis";
+        size /= 2;
+      } else if (packed) {
+        ICHECK_EQ(stride % 2, 0)
+            << "NDDMA packed FP4 stride must be byte-aligned";
+        stride /= 2;
+      }
+      if (size != 1) {
+        modes.emplace_back(size, stride);
+      }
+    }
+    return modes;
+  };
+  auto src_modes = storage_modes(op.src, src_range, src_wide);
+  auto dst_modes = storage_modes(op.dst, dst_range, dst_wide);
+  ICHECK(src_modes.size() == dst_modes.size() && src_modes.size() <= 5)
+      << "NDDMA requires matching regions with at most five active axes";
+  constexpr int64_t kCountLimit = (1LL << 20) - 1;
+  constexpr int64_t kSourceStrideLimit = (1LL << 40) - 1;
+  int64_t src_span = 1, dst_span = 1;
+  std::vector<PrimExpr> args(19, C(0));
+  for (size_t axis = 0; axis < src_modes.size(); ++axis) {
+    auto [size, src_stride] = src_modes[axis];
+    auto [dst_size, dst_stride] = dst_modes[axis];
+    ICHECK(size == dst_size && size > 0 && size <= kCountLimit)
+        << "NDDMA axis " << axis << " requires matching lengths in [1, "
+        << kCountLimit << "], got " << size << " and " << dst_size;
+    ICHECK(src_stride > 0 && src_stride <= kSourceStrideLimit &&
+           dst_stride > 0 && dst_stride <= kCountLimit)
+        << "NDDMA stride exceeds the instruction range on axis " << axis;
+    ICHECK_GE(dst_stride, dst_span)
+        << "NDDMA destination axes overlap or interleave on axis " << axis;
+    src_span += (size - 1) * src_stride;
+    dst_span += (size - 1) * dst_stride;
+    args[2 + axis] = I(size);
+    args[7 + axis] = C(src_stride);
+    args[12 + axis] = C(dst_stride);
+  }
+  ICHECK(src_span <= (1LL << 40) / bytes && dst_span <= (1LL << 40) / bytes)
+      << "NDDMA byte span exceeds the instruction address range";
+  for (size_t axis = src_modes.size(); axis < 5; ++axis) {
+    args[2 + axis] = I(1);
+  }
+  auto endpoint = [&](const Buffer &buffer, const StridedLayout &layout,
+                      int64_t span, int mask) {
+    PrimExpr extent = C(packed ? 2 * span : span);
+    PrimExpr ptr = Call(DataType::Handle(), builtin::tvm_access_ptr(),
+                        {TypeAnnotation(buffer->dtype), buffer->data,
+                         layout.offset, extent, I(mask)});
+    return NormalizeFloat4ByteViewPtr(buffer, ptr, layout.offset, extent, mask);
+  };
+  args[0] = endpoint(op.dst, dst_wide, dst_span, 2);
+  args[1] = endpoint(op.src, src_wide, src_span, 1);
+  args[17] = I(bytes);
+  args[18] = I(op.L2CacheCtrlOr(0));
+  return Array<PrimExpr>(args.begin(), args.end());
+}
+
+Stmt LowerNDDMACopy(const AscendCopyNode &op, const LowerArgs &T,
+                   const Array<Range> &src_range, const Array<Range> &dst_range,
+                   const PrimExpr &has_data, const char *diagnostic,
+                   arith::Analyzer *analyzer) {
+  auto arch = T.target->GetAttr<ffi::String>("arch");
+  if (!arch || arch.value().empty()) {
+    arch = T.target->GetAttr<ffi::String>("mcpu");
+  }
+  const char *env_arch = std::getenv("ASCEND_NPU_ARCH");
+  std::string npu_arch = arch && !arch.value().empty()
+                             ? std::string(arch.value())
+                             : (env_arch && *env_arch ? env_arch : "dav-3510");
+  ICHECK_EQ(npu_arch, "dav-3510")
+      << diagnostic << " NDDMA requires the dav-3510 AscendC target.";
+  ICHECK(!op.annotations.count(attr::kNDDMAInPipeline))
+      << "NDDMA is not supported inside T.Stage or T.Pipelined";
+  ICHECK_EQ(op.data_select, 0) << "NDDMA copy does not support row padding";
+  ICHECK_EQ(op.transpose, 0) << "NDDMA copy requires matching axis order";
+  ICHECK(IsNDDMADataType(op.src->dtype) && op.src->dtype == op.dst->dtype)
+      << "NDDMA requires a supported matching dtype, got " << op.src->dtype
+      << " and " << op.dst->dtype;
+  ICHECK(!FindLayoutForBuffer(T.layout_map, op.src).defined() &&
+         !FindLayoutForBuffer(T.layout_map, op.dst).defined())
+      << "NDDMA requires physical buffer views without layout remapping";
+
+  With<arith::ConstraintContext> nonempty(analyzer, has_data);
+  Array<PrimExpr> args = PlanNDDMACopy(op, src_range, dst_range, analyzer);
+  Stmt transfer =
+      Evaluate(Call(DataType::Void(), ascend_nddma_gm_to_ubuf(), args));
+  if (!is_one(has_data) && !analyzer->CanProve(has_data)) {
+    transfer = IfThenElse(has_data, transfer);
+  }
+  return transfer;
+}
+
 Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                   arith::Analyzer *analyzer, DMAPath dma_path) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
@@ -453,7 +609,15 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   PrimExpr call;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
-    MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
+    auto ordinary = PlanMTECopy(src_region, dst_region, analyzer);
+    if (const auto *diagnostic = std::get_if<const char *>(&ordinary)) {
+      ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
+          << *diagnostic << " Source ranges: " << src_range
+          << ", destination ranges: " << dst_range;
+      return LowerNDDMACopy(op, T, src_range, dst_range, has_data, *diagnostic,
+                            analyzer);
+    }
+    MTECopy2D plan = std::get<MTECopy2D>(ordinary);
 
     PrimExpr plan_row_bytes =
         AscendMTEBytesFromElements(plan.row_elems, elem_bits);

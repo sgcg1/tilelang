@@ -1753,8 +1753,46 @@ void CodeGenTileLangAscend::EmitBlockscaledGemmL1_(const CallNode *op) {
                  {op->args[17]}});
 }
 
+void CodeGenTileLangAscend::EmitNDDMACopy_(const CallNode *op) {
+  ICHECK_EQ(op->args.size(), 19U);
+  int64_t bytes = Downcast<IntImm>(op->args[17])->value;
+  ICHECK(bytes == 1 || bytes == 2 || bytes == 4);
+  std::string element_type = "uint" + std::to_string(bytes * 8) + "_t";
+  PrintIndent();
+  stream << "{\n";
+  PrintIndent();
+  stream << "asc_sync();\n";
+  for (int axis = 0; axis < 5; ++axis) {
+    PrintIndent();
+    stream << "asc_set_ndim_loop" << axis << "_stride("
+           << PrintExpr(op->args[12 + axis]) << ", "
+           << PrintExpr(op->args[7 + axis]) << ");\n";
+  }
+  PrintIndent();
+  stream << "asc_ndim_pad_count_config nddma_pad{};\n";
+  PrintIndent();
+  stream << "asc_set_ndim_pad_count(nddma_pad);\n";
+  PrintIndent();
+  stream << "asc_ndim_copy_dci();\n";
+  PrintIndent();
+  stream << "asc_ndim_copy_gm2ub((__ubuf__ " << element_type << "*)("
+         << PrintExpr(op->args[0]) << "), (__gm__ " << element_type << "*)("
+         << PrintExpr(op->args[1]) << ")";
+  for (int axis = 0; axis < 5; ++axis) {
+    stream << ", " << PrintExpr(op->args[2 + axis]);
+  }
+  stream << ", 0, 0, true, static_cast<asc_load_l2_cache_mode>("
+         << PrintExpr(op->args[18]) << "));\n";
+  PrintIndent();
+  stream << "asc_sync();\n";
+  PrintIndent();
+  stream << "}\n";
+}
+
 bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
-  if (op->op.same_as(tl::ascend_copy_gm_to_ubuf())) {
+  if (op->op.same_as(tl::ascend_nddma_gm_to_ubuf())) {
+    EmitNDDMACopy_(op);
+  } else if (op->op.same_as(tl::ascend_copy_gm_to_ubuf())) {
     EmitGmToUbufCopy_(op);
   } else if (op->op.same_as(tl::ascend_set_copy_pad_value())) {
     EmitSetCopyPadValue_(op);

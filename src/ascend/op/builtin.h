@@ -280,6 +280,10 @@ TVM_DLL const Op &ascend_cross_core_wait_flag();
  */
 TVM_DLL const Op &ascend_copy_gm_to_ubuf();
 
+// Synchronous NDDMA: dst, src, five counts, five source strides, five
+// destination strides (innermost first), storage width in bytes, cache mode.
+TVM_DLL const Op &ascend_nddma_gm_to_ubuf();
+
 /*!
  * \brief Ascend set padding fill value for subsequent padded MTE copies.
  *
