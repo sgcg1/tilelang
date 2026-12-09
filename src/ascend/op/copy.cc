@@ -551,7 +551,11 @@ PrimExpr MakeNDDMACall(const AscendCopyNode &op, const LowerArgs &T,
                              : (env_arch && *env_arch ? env_arch : "dav-3510");
   ICHECK_EQ(npu_arch, "dav-3510")
       << diagnostic << " NDDMA requires the dav-3510 AscendC target.";
-  ICHECK(!op.annotations.count(attr::kNDDMAInPipeline))
+  const char *probe = std::getenv("TILELANG_NDDMA_ASYNC_PROBE");
+  const bool use_scheduled_events =
+      probe && probe[0] == '1' && probe[1] == '\0';
+  ICHECK(use_scheduled_events ||
+         !op.annotations.count(attr::kNDDMAInPipeline))
       << "NDDMA is not supported inside T.Stage or T.Pipelined";
   ICHECK_EQ(op.data_select, 0) << "NDDMA copy does not support row padding";
   ICHECK_EQ(op.transpose, 0) << "NDDMA copy requires matching axis order";
