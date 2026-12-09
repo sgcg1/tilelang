@@ -424,6 +424,13 @@ private:
       return Parent::VisitStmt_(op);
     }
 
+    const bool in_pipeline =
+        pipeline_depth_ != 0 && dma_path == ascend::DMAPath::kGMToUB;
+    // Multi-buffer scheduling can change the region rank before lowering.
+    ICHECK(!in_pipeline || copy->permute.empty())
+        << "T.copy permute via NDDMA is not supported inside T.Stage or "
+           "T.Pipelined";
+
     // Clamp the copy's tail to the in-bounds region. The traversal analyzer
     // has the enclosing loop / thread / block-iter ranges bound (via
     // IRMutatorWithAnalyzer), matching copy.cc's lowering-time analyzer.
@@ -431,8 +438,6 @@ private:
         ascend::ClampDMACopyTail(*copy, analyzer_);
 
     Stmt copy_stmt = GetRef<Stmt>(op);
-    const bool in_pipeline =
-        pipeline_depth_ != 0 && dma_path == ascend::DMAPath::kGMToUB;
     // Rebuild the copy call to apply clipping or mark pipeline context.
     if (bounded.clamped || in_pipeline) {
       Array<PrimExpr> new_args = call->args;
@@ -446,7 +451,8 @@ private:
       if (in_pipeline) {
         annotations.Set(attr::kNDDMAInPipeline, Integer(1));
       }
-      copy_stmt = Evaluate(Call(call->dtype, call->op, new_args, annotations));
+      copy_stmt =
+          Evaluate(Call(call->dtype, call->op, new_args, annotations));
     }
 
     // Keep every padding write with the copy that prepares this L1 tile.

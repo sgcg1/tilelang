@@ -355,6 +355,103 @@ def test_nddma_codegen_emits_one_synchronous_transfer():
     assert "asc_sync();" in before and "asc_sync();" in after
 
 
+def test_nddma_permute_cycle_uses_destination_axis_order():
+    src = tirx.decl_buffer((2, 3, 4), "float32", name="src")
+    dst = tirx.decl_buffer((4, 2, 3), "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst, permute=(2, 0, 1)), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:17], [3, 2, 4, 1, 1, 4, 12, 1, 0, 0, 1, 3, 6, 0, 0])
+
+
+def test_nddma_permute_clips_the_mapped_destination_axis():
+    src = tirx.decl_buffer((5, 3), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst, _region(src, (4, 3), (3, 0)), permute=(1, 0), clamp=True), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:17], [2, 3, 1, 1, 1, 3, 1, 0, 0, 0, 1, 4, 0, 0, 0])
+    _equal(copy.args[0].args[2:], [0, 10, 2])
+    _equal(copy.args[1].args[2:], [9, 6, 1])
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["fixed-axis", "packed-fp4"])
+def test_nddma_permute_preserves_region_axes_and_fp4_pairs(packed):
+    if packed:
+        src = tirx.decl_buffer((2, 3, 8), "float4_e2m1fn", name="src")
+        dst = tirx.decl_buffer((3, 2, 8), "float4_e2m1fn", name="dst", scope="shared.dyn")
+        after = _lower(src, dst, permute=(1, 0, 2))
+        expected = [4, 2, 3, 1, 1, 1, 12, 4, 0, 0, 1, 4, 8, 0, 0]
+    else:
+        src = tirx.decl_buffer((4, 2, 3), "float32", name="src")
+        dst = tirx.decl_buffer((1, 3, 2), "float32", name="dst", scope="shared.dyn")
+        after = _lower(src, dst, _region(src, (1, 2, 3), (2, 0, 0)), permute=(0, 2, 1))
+        expected = [2, 3, 1, 1, 1, 3, 1, 0, 0, 0, 1, 2, 0, 0, 0]
+    (copy,) = calls(after, "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:17], expected)
+
+
+@pytest.mark.parametrize(
+    "permute,transpose,match",
+    [((0, -1), False, "nonnegative"), ((0, 0), False, "exactly once"), ((0, 1), True, "mutually exclusive")],
+)
+def test_nddma_permute_rejects_invalid_arguments(permute, transpose, match):
+    src = tirx.decl_buffer((2, 3), "float32", name="src")
+    dst = tirx.decl_buffer((3, 2), "float32", name="dst", scope="shared.dyn")
+    with pytest.raises(ValueError, match=match):
+        _lower(src, dst, permute=permute, transpose=transpose)
+
+
+def test_nddma_permute_rejects_moving_fp4_packed_axis():
+    src = tirx.decl_buffer((4, 8), "float4_e2m1fn", name="src")
+    dst = tirx.decl_buffer((8, 4), "float4_e2m1fn", name="dst", scope="shared.dyn")
+    with pytest.raises(ValueError, match="preserve the packed FP4"):
+        _lower(src, dst, permute=(1, 0))
+
+
+def test_nddma_permute_requires_provably_equal_extents():
+    src = tirx.decl_buffer((2, 3), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    with pytest.raises(ValueError, match="provably equal extents for source axis 0 and destination axis 1"):
+        T.copy(src, dst, permute=(1, 0))
+
+
+@pytest.mark.parametrize("context", ["stage", "pipelined"])
+def test_nddma_permute_pipeline_rejection_through_lower(context):
+    @T.prim_func
+    def main(src: T.Tensor((4, 8), "float32"), dst: T.Tensor((2, 8, 4), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((8, 4), "float32")
+            if context == "stage":
+                with T.Stage(0):
+                    T.copy(src, ub, permute=(1, 0))
+                T.copy(ub, dst[0, :, :])
+            else:
+                for i in T.Pipelined(2, num_stages=2):
+                    T.copy(src, ub, permute=(1, 0))
+                    T.copy(ub, dst[i, :, :])
+
+    with pytest.raises(tvm.error.InternalError, match=r"T\.copy permute via NDDMA is not supported inside"):
+        tilelang.lower(main, target="ascend", enable_device_compile=False)
+
+
+def test_nddma_permute_rejects_local_destination_in_ir():
+    src = tirx.decl_buffer((2, 2), "float32", name="src")
+    dst = tirx.decl_buffer((2, 2), "float32", name="dst", scope="local")
+
+    def add_permute(body):
+        copy = body.value
+        annotations = {"permute": [tirx.IntImm("int32", 1), tirx.IntImm("int32", 0)]}
+        return tirx.Evaluate(tirx.call_intrin(copy.dtype, copy.op, *copy.args, annotations=annotations))
+
+    with pytest.raises(tvm.error.InternalError, match="NDDMA permute requires AscendC GM-to-UB copy"):
+        _lower(src, dst, wrap=add_permute)
+
+
+def test_nddma_permute_identity_uses_ordinary_dma():
+    src = tirx.decl_buffer((2, 3), "float32", name="src")
+    dst = tirx.decl_buffer((2, 3), "float32", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, permute=(0, 1))
+    (copy,) = calls(after, "tl.ascend_copy_gm_to_ubuf")
+    _equal(copy.args[3:5], [1, 24])
+
+
 def test_dynamic_rows_keep_the_stride_across_a_fixed_middle_axis():
     rows = tirx.Var("rows", "int32")
     src = tirx.decl_buffer((4, 2, 32), "float32", name="src")

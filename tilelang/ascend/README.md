@@ -237,6 +237,17 @@ The NDDMA transfer is synchronous and uses full pipeline barriers around
 the transfer. These barriers can reduce overlap with neighboring operations.
 NDDMA is unsupported inside `T.Stage` or `T.Pipelined`.
 
+For an explicit axis reorder, pass `permute` to a GM-to-UB copy.
+For example, `T.copy(src, dst, permute=(1, 0))` copies a source of shape
+`(2, 3)` into a destination of shape `(3, 2)`, with destination axis 0
+coming from source axis 1. A non-identity permutation uses synchronous
+NDDMA and requires provably equal extents along each pair of mapped axes.
+Use each region axis exactly once with a nonnegative index. An identity
+permutation follows the usual copy path. Any explicit `permute` conflicts
+with `transpose=True`, and a non-identity permutation also conflicts with
+the row-padding options `pad_value` and `data_select`. Packed FP4 copies
+must keep the innermost axis in place.
+
 ### Batched GM-to-L1 copies
 
 With the Ascend C target, `T.copy` can transfer a three-dimensional
