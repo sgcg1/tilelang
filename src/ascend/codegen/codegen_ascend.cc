@@ -1,6 +1,7 @@
 #include "codegen_ascend.h"
 #include "ascend/op/nd2nz.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -1778,10 +1779,16 @@ void CodeGenTileLangAscend::EmitNDDMACopy_(const CallNode *op) {
   const int64_t bytes = GetIntImmArg(op, 17, intrinsic, "storage width");
   ICHECK(bytes == 1 || bytes == 2 || bytes == 4)
       << "NDDMA storage width must be 1, 2, or 4 bytes, got " << bytes;
+  // Experiment only: leave ordering to existing scheduled pipe events.
+  const char *probe = std::getenv("TILELANG_NDDMA_ASYNC_PROBE");
+  const bool use_scheduled_events =
+      probe && probe[0] == '1' && probe[1] == '\0';
   std::string element_type = "uint" + std::to_string(bytes * 8) + "_t";
   PrintIndent();
   stream << "{\n";
-  EmitCApiCall_("asc_sync", {});
+  if (!use_scheduled_events) {
+    EmitCApiCall_("asc_sync", {});
+  }
   for (int axis = 0; axis < 5; ++axis) {
     EmitCApiCall_("asc_set_ndim_loop" + std::to_string(axis) + "_stride",
                   {{op->args[12 + axis]}, {op->args[7 + axis]}});
@@ -1801,7 +1808,9 @@ void CodeGenTileLangAscend::EmitNDDMACopy_(const CallNode *op) {
   }
   stream << ", 0, 0, true, static_cast<asc_load_l2_cache_mode>("
          << PrintExpr(op->args[18]) << "));\n";
-  EmitCApiCall_("asc_sync", {});
+  if (!use_scheduled_events) {
+    EmitCApiCall_("asc_sync", {});
+  }
   PrintIndent();
   stream << "}\n";
 }
