@@ -37,6 +37,7 @@
 #include "transform/common/pipeline_utils.h"
 #include "transform/loop_partition.h"
 
+#include "ascend/transform/attr.h"
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
 #include "ascend/transform/buffer_version.h"
@@ -212,6 +213,12 @@ public:
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
+    substituter.sync_inserted_ = f->GetAttr<Bool>(attr::kAscendSyncInserted)
+                                     .value_or(Bool(false))
+                                     ->value;
+    if (substituter.sync_inserted_) {
+      f = tvm::WithoutAttr(std::move(f), attr::kAscendSyncInserted);
+    }
     substituter.mx_sf_bindings_ = CollectL0SFBindings(f->body);
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
@@ -1253,6 +1260,7 @@ private:
 
     LowerArgs lower_args;
     lower_args.target = target_;
+    lower_args.ascend_sync_inserted = sync_inserted_;
     lower_args.thread_bounds = thread_bounds;
     lower_args.thread_index = CurrentThreadIndex();
     lower_args.layout_map = layout_map_;
@@ -1558,6 +1566,7 @@ private:
   }
 
   Target target_;
+  bool sync_inserted_{false};
   Map<String, Any> block_annotations_;
   // Allocation binding; SF handles and data remain separate logical storages.
   L0SFBindings mx_sf_bindings_;

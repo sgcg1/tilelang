@@ -127,6 +127,8 @@ struct LowerArgs {
   // cluster). Used by TMA copy lowering to scale expect_tx bytes for cluster
   // barriers.
   int cluster_size = 1;
+  // Set by Ascend lowering after the automatic synchronization pass.
+  bool ascend_sync_inserted = false;
 
   // Callbacks used by op lowerings to request pass-owned resources or report
   // metadata that later passes need.

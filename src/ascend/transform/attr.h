@@ -30,6 +30,13 @@ constexpr const char *kAscendTask = "tl.ascend_task";
 // task materialized from the enclosed statements. Consumed by
 // MaterializeScheduleUnits before AutoSchedule.
 constexpr const char *kAscendStage = "tl.ascend_stage";
+// Copy annotation preserved across scheduling for synchronous NDDMA legality.
+constexpr const char *kNDDMAInPipeline = "tl.nddma_in_pipeline";
+// PrimFunc provenance from InsertSync, consumed by AscendLowerTileOp.
+constexpr const char *kAscendSyncInserted = "tl.ascend_sync_inserted";
+// Lowered NDDMA call already ordered by scheduled pipe events.
+constexpr const char *kNDDMAUsesScheduledEvents =
+    "tl.nddma_uses_scheduled_events";
 
 // Short-lived scheduled-TIR wrapper shared by AutoSchedule, AssignCore,
 // PrepareMultiBuffer, ResolveCore, InsertSync, MaterializeMultiBuffer, and
