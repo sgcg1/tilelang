@@ -426,8 +426,8 @@ struct NDDMAAxis {
 std::vector<NDDMAAxis> GetNDDMAStorageModes(const Buffer &buffer,
                                             const Array<Range> &ranges,
                                             const StridedLayout &layout,
-                                            bool packed,
                                             arith::Analyzer *analyzer) {
+  const bool packed = buffer->dtype.is_float4_e2m1fn();
   auto wide = [](PrimExpr value) { return cast(DataType::Int(64), value); };
   auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
   auto constant = [&](const PrimExpr &expr, const char *field) {
@@ -489,11 +489,24 @@ Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
                                                  IndexWidth::k64);
   auto dst_wide = StridedLayout::FromBufferRange(op.dst, dst_range, elem_bits,
                                                  IndexWidth::k64);
+  if (!op.permute.empty()) {
+    size_t rank = op.permute.size();
+    ICHECK_EQ(src_wide.modes.size(), rank)
+        << "NDDMA permutation requires one entry per source region axis";
+    ICHECK_EQ(dst_wide.modes.size(), rank)
+        << "NDDMA permutation requires one entry per destination region axis";
+    ICHECK(!packed ||
+           op.permute.back()->value == static_cast<int64_t>(rank - 1))
+        << "NDDMA permute must preserve the packed FP4 innermost axis";
+    auto source_modes = src_wide.modes;
+    for (size_t dst_axis = 0; dst_axis < rank; ++dst_axis) {
+      size_t src_axis = op.permute[dst_axis]->value;
+      src_wide.modes[rank - 1 - dst_axis] = source_modes[rank - 1 - src_axis];
+    }
+  }
   auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
-  auto src_modes =
-      GetNDDMAStorageModes(op.src, src_range, src_wide, packed, analyzer);
-  auto dst_modes =
-      GetNDDMAStorageModes(op.dst, dst_range, dst_wide, packed, analyzer);
+  auto src_modes = GetNDDMAStorageModes(op.src, src_range, src_wide, analyzer);
+  auto dst_modes = GetNDDMAStorageModes(op.dst, dst_range, dst_wide, analyzer);
   ICHECK(src_modes.size() == dst_modes.size() && src_modes.size() <= 5)
       << "NDDMA requires matching regions with at most five active axes";
   constexpr int64_t kCountLimit = (1LL << 20) - 1;
@@ -551,9 +564,10 @@ PrimExpr MakeNDDMACall(const AscendCopyNode &op, const LowerArgs &T,
                              : (env_arch && *env_arch ? env_arch : "dav-3510");
   ICHECK_EQ(npu_arch, "dav-3510")
       << diagnostic << " NDDMA requires the dav-3510 AscendC target.";
-  ICHECK(T.ascend_sync_inserted ||
+  ICHECK((T.ascend_sync_inserted && op.permute.empty()) ||
          !op.annotations.count(attr::kNDDMAInPipeline))
-      << "NDDMA is not supported inside T.Stage or T.Pipelined";
+      << (op.permute.empty() ? "NDDMA" : "T.copy permute via NDDMA")
+      << " is not supported inside T.Stage or T.Pipelined";
   ICHECK_EQ(op.data_select, 0) << "NDDMA copy does not support row padding";
   ICHECK_EQ(op.transpose, 0) << "NDDMA copy requires matching axis order";
   ICHECK(IsNDDMADataType(op.src->dtype) && op.src->dtype == op.dst->dtype)
@@ -593,7 +607,6 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   }
   Array<Range> src_range = NormalizeEmptyUnitAxesForMTE(op.src_range, analyzer);
   Array<Range> dst_range = NormalizeEmptyUnitAxesForMTE(op.dst_range, analyzer);
-
   auto make_access_ptr = [&](const Buffer &buf, const Array<Range> &ranges,
                              PrimExpr extent, int rw_mask) -> PrimExpr {
     Array<PrimExpr> indices;
@@ -615,6 +628,7 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       op.dst, dst_range, op.dst->dtype.bits() * op.dst->dtype.lanes());
   const bool use_row_dma =
       dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM;
+  // Row DMA builds its own access pointers from the planned geometry.
   PrimExpr src_region_elements, src_ptr, dst_ptr;
   if (!use_row_dma) {
     src_region_elements = region_elements(src_range);
@@ -627,7 +641,11 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   PrimExpr l2_cache_ctrl = I(op.L2CacheCtrlOr(0));
 
   PrimExpr call;
-  if (use_row_dma) {
+  if (!op.permute.empty()) {
+    // Coalesced DMA geometry does not encode the requested axis mapping.
+    call = MakeNDDMACall(op, T, src_range, dst_range, has_data,
+                         "Explicit axis permutation.", analyzer);
+  } else if (use_row_dma) {
     auto ordinary = PlanMTECopy(src_region, dst_region, analyzer);
     if (const auto *diagnostic = std::get_if<const char *>(&ordinary)) {
       ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
@@ -1352,22 +1370,25 @@ struct AscendCopyImpl {
 
   static Stmt Lower(const AscendCopyNode &op, const LowerArgs &T,
                     arith::Analyzer *analyzer) {
+    const bool in_simt_vf = IsInsideSimtVF(T);
+    const DMAPath dma_path = GetDMAPath(op.src, op.dst);
+    if (!op.permute.empty()) {
+      ICHECK(!in_simt_vf) << "NDDMA permute is not supported inside T.SimtVF";
+      ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
+          << "NDDMA permute requires AscendC GM-to-UB copy";
+    }
     ICHECK(!IsL0SFBuffer(op.src))
         << "L0 SF handles can only be read by gemm_blockscaled";
     if (IsL0SFBuffer(op.dst)) {
-      DMAPath dma_path = GetDMAPath(op.src, op.dst);
       ICHECK(dma_path == DMAPath::kL1ToL0ASF || dma_path == DMAPath::kL1ToL0BSF)
           << "Ascend MX scale-factor copy expects an L1 source and an "
              "L0A/L0B SF handle destination, got "
           << op.src.scope() << " -> " << op.dst.scope();
       return LowerMxSfLoad(op, T, analyzer, dma_path == DMAPath::kL1ToL0ASF);
     }
-    if (!IsInsideSimtVF(T) && !IsLocalBuffer(op.src) &&
-        !IsLocalBuffer(op.dst)) {
-      DMAPath dma_path = GetDMAPath(op.src, op.dst);
-      if (dma_path != DMAPath::kNone) {
-        return LowerDMACopy(op, T, analyzer, dma_path);
-      }
+    if (!in_simt_vf && !IsLocalBuffer(op.src) && !IsLocalBuffer(op.dst) &&
+        dma_path != DMAPath::kNone) {
+      return LowerDMACopy(op, T, analyzer, dma_path);
     }
 
     return LowerAscendNormalCopy(op, T, analyzer);
@@ -1394,6 +1415,23 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
   node->nd2nz = int_or("nd2nz", 0);
   node->dual_dst_ctl = int_or("dual_dst_ctl", 0);
   node->transpose = int_or("transpose", 0);
+  if (auto value = node->annotations.Get("permute")) {
+    auto permutation = Downcast<Array<Integer>>(value.value());
+    size_t rank = node->src_range.size();
+    ICHECK_EQ(permutation.size(), rank);
+    ICHECK_EQ(node->dst_range.size(), rank);
+    ICHECK_EQ(node->transpose, 0)
+        << "Ascend T.copy permute and transpose=True are mutually exclusive";
+    std::vector<bool> seen(rank, false);
+    for (const Integer &axis : permutation) {
+      ICHECK(axis->value >= 0 && static_cast<size_t>(axis->value) < rank &&
+             !seen[axis->value])
+          << "Ascend T.copy permute must contain each nonnegative region axis "
+             "exactly once";
+      seen[axis->value] = true;
+    }
+    node->permute = permutation;
+  }
   node->data_select = int_or("data_select", 0);
   node->mx_sf_data = std::nullopt;
   node->l2_cache_ctrl = std::nullopt;

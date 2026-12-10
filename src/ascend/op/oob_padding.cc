@@ -87,7 +87,12 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
   std::vector<size_t> src_axes, dst_axes;
   std::vector<size_t> src_singleton_axes, dst_singleton_axes;
 
-  if (dma_path == DMAPath::kGMToL1) {
+  if (!op.permute.empty()) {
+    for (size_t axis = 0; axis < op.permute.size(); ++axis) {
+      src_axes.push_back(op.permute[axis]->value);
+      dst_axes.push_back(axis);
+    }
+  } else if (dma_path == DMAPath::kGMToL1) {
     auto [src_layout, dst_layout] = NormalizeGMToL1Copy(
         op.src, op.src_range, op.dst, op.dst_range, analyzer);
     size_t src_inner_axis = static_cast<size_t>(src_layout.modes[0].axis);
