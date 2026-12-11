@@ -45,6 +45,7 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/utils.h"
+#include "transform/common/pipeline_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -346,9 +347,23 @@ private:
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
     const bool is_task = op->attr_key == attr::kAscendTask;
+    const bool is_stage = op->attr_key == attr::kAscendStage;
     task_depth_ += is_task;
+    pipeline_depth_ += is_stage;
     Stmt stmt = Parent::VisitStmt_(op);
+    pipeline_depth_ -= is_stage;
     task_depth_ -= is_task;
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    auto stages = GetPipelineNumStages(op);
+    const bool pipelined = (stages && stages.value()->value > 0) ||
+                           op->annotations.count("tl_pipeline_stage") ||
+                           op->annotations.count("tl_pipeline_order");
+    pipeline_depth_ += pipelined;
+    Stmt stmt = Parent::VisitStmt_(op);
+    pipeline_depth_ -= pipelined;
     return stmt;
   }
 
@@ -392,6 +407,13 @@ private:
 
     AscendCopy copy_obj(call->args, call->annotations);
     const AscendCopyNode *copy = copy_obj.get();
+
+    // Multi-buffer scheduling may add a physical axis after this pass.
+    if (const char *feature = copy->ExplicitNDDMAName()) {
+      ICHECK(pipeline_depth_ == 0)
+          << "T.copy " << feature
+          << " via NDDMA is not supported inside T.Stage or T.Pipelined";
+    }
 
     ascend::DMAPath dma_path = ascend::GetDMAPath(copy->src, copy->dst);
     // Only GM-facing paths need semantic range clamping. All DMA paths receive
@@ -450,6 +472,7 @@ private:
   }
 
   int task_depth_{0};
+  int pipeline_depth_{0};
   LayoutMap layout_map_;
   VarAxisMap mx_l1_k_axes_;
 };

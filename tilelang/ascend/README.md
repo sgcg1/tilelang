@@ -238,6 +238,15 @@ and can overlap independent work, including in `T.Stage` and `T.Pipelined`.
 With automatic scheduling disabled, NDDMA uses full barriers around each
 transfer. This mode does not apply automatic software pipelining.
 
+For an explicit GM-to-UB axis reorder, pass `permute` to `T.copy`.
+For example, `permute=(1, 0)` copies a source of shape `(2, 3)` into a
+destination of shape `(3, 2)`. Each destination axis selects its source axis
+by a nonnegative index, and mapped extents must be provably equal. An identity
+permutation follows the usual copy path. `permute` is mutually exclusive with
+`transpose=True`. A non-identity permutation uses NDDMA with the synchronization
+policy above and does not support row padding, `T.Stage`, or `T.Pipelined`.
+Packed FP4 requires the innermost axis to stay in place.
+
 ### Batched GM-to-L1 copies
 
 With the Ascend C target, `T.copy` can transfer a three-dimensional

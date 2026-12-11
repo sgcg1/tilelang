@@ -10,7 +10,7 @@ from tilelang.language.copy_op import (
     copy as _common_copy,
 )
 from tilelang.language.utils import _normalize_annotations
-from tilelang.utils.language import to_buffer_region
+from tilelang.utils.language import to_buffer_region, to_tile_region
 from tvm import arith, tirx
 
 __all__ = ["copy", "dual_copy"]
@@ -227,12 +227,42 @@ def _normalize_l2_cache_ctrl(value: int | str | tirx.IntImm | tirx.StringImm | N
     raise TypeError(f"l2_cache_ctrl must be int, str, or None, got {type(value)}")
 
 
+def _resolve_copy_permutation(
+    src: BufferLikeType, dst: BufferLikeType, permute: tuple[int, ...]
+) -> tuple[tirx.BufferRegion, tirx.BufferRegion] | None:
+    """Return the two copy regions, or None for an identity permutation."""
+    if not isinstance(permute, tuple) or any(type(axis) is not int for axis in permute):
+        raise TypeError("Ascend T.copy permute must be a tuple of integers")
+    src_region = to_buffer_region(src)
+    rank = len(src_region.region)
+    if sorted(permute) != list(range(rank)):
+        raise ValueError("Ascend T.copy permute must contain each nonnegative region axis exactly once")
+    if permute == tuple(range(rank)):
+        return None
+
+    dst_region = to_buffer_region(dst)
+    if len(dst_region.region) != rank:
+        raise ValueError("Ascend T.copy permute requires matching region ranks")
+    if src_region.buffer.scope() != "global" or dst_region.buffer.scope() not in ("shared", "shared.dyn"):
+        raise ValueError("Ascend T.copy permute is supported only for GM→UB")
+    analyzer = arith.Analyzer()
+    for dst_axis, src_axis in enumerate(permute):
+        if not analyzer.can_prove_equal(src_region.region[src_axis].extent, dst_region.region[dst_axis].extent):
+            raise ValueError(
+                f"Ascend T.copy permute requires provably equal extents for source axis {src_axis} and destination axis {dst_axis}"
+            )
+    if str(src_region.buffer.dtype) == "float4_e2m1fn" and permute[-1] != rank - 1:
+        raise ValueError("Ascend T.copy permute must preserve the packed FP4 innermost axis")
+    return src_region, dst_region
+
+
 def copy(  # noqa: A001
     src: BufferLikeType,
     dst: BufferLikeType,
     *,
     coalesced_width: int | None = None,
     transpose: bool = False,
+    permute: tuple[int, ...] | None = None,
     l0_pitch: int | tirx.PrimExpr | None = None,
     l2_cache_ctrl: int | str | None = None,
     unit_flag_ctrl: int | tirx.PrimExpr | None = None,
@@ -277,6 +307,9 @@ def copy(  # noqa: A001
             memory access. Defaults to None.
         transpose (bool, keyword-only): Ascend GM→L1 only. Emit dn2nz (which
             transposes the N/D mapping) instead of nd2nz. Defaults to False.
+        permute (tuple[int, ...] | None, keyword-only): GM→UB axis order.
+            Entry j selects the source axis for destination axis j. Fixed
+            axes remain in the numbering. Mutually exclusive with transpose.
         l0_pitch (int | PrimExpr | None, keyword-only): L0 matrix pitch in
             16-element M/N fractal blocks, not bytes or an inter-block gap.
             For L1→L0A/L0B, overrides the destination pitch; for L0C→UB/GM,
@@ -309,6 +342,19 @@ def copy(  # noqa: A001
     Returns:
         tirx.PrimExpr | tirx.Stmt: A handle to the copy operation.
     """
+    ann = _normalize_annotations(annotations)
+    permute = ann.pop("permute", permute)
+    if permute is not None:
+        if transpose or ann.get("transpose", 0):
+            raise ValueError("Ascend T.copy permute and transpose=True are mutually exclusive")
+        regions = _resolve_copy_permutation(src, dst, permute)
+        if regions is not None:
+            if pad_value is not None or data_select or ann.get("data_select", 0):
+                raise ValueError("Ascend T.copy permute does not support row padding")
+            # Matching extents across a permutation already prove equal element counts.
+            src, dst = regions
+            ann["permute"] = [tirx.IntImm("int32", axis) for axis in permute]
+
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         src_elems = prod(src.shape)
         dst_elems = prod(dst.shape)
@@ -322,8 +368,6 @@ def copy(  # noqa: A001
         # to reuse common normalization without imposing common shape equality.
         src = to_buffer_region(src, access_type="r")
         dst = to_buffer_region(dst, access_type="w")
-
-    ann = _normalize_annotations(annotations)
 
     if l0_pitch is not None and "l0_pitch" not in ann:
         ann["l0_pitch"] = l0_pitch
@@ -387,6 +431,16 @@ def copy(  # noqa: A001
         ann["data_select"] = tirx.IntImm("int32", 1)
     if data_select and "data_select" not in ann:
         ann["data_select"] = tirx.IntImm("int32", 1)
+
+    if "permute" in ann:
+        # Keep each region in its own axis order for the permuted copy.
+        return tirx.call_intrin(
+            "handle",
+            tirx.op.Op.get("tl.tileop.ascend_copy"),
+            to_tile_region(src, "r"),
+            to_tile_region(dst, "w"),
+            annotations=ann,
+        )
 
     ret = _common_copy(
         src,

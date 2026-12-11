@@ -488,6 +488,20 @@ Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
                                                  IndexWidth::k64);
   auto dst_wide = StridedLayout::FromBufferRange(op.dst, dst_range, elem_bits,
                                                  IndexWidth::k64);
+  if (!op.permute.empty()) {
+    size_t rank = op.permute.size();
+    ICHECK_EQ(src_wide.modes.size(), rank);
+    ICHECK_EQ(dst_wide.modes.size(), rank);
+    ICHECK(!packed ||
+           op.permute.back()->value == static_cast<int64_t>(rank - 1))
+        << "NDDMA permute must preserve the packed FP4 innermost axis";
+    // Layout modes run innermost first. The API numbers axes outermost first.
+    auto source_modes = src_wide.modes;
+    for (size_t dst_axis = 0; dst_axis < rank; ++dst_axis) {
+      size_t src_axis = op.permute[dst_axis]->value;
+      src_wide.modes[rank - 1 - dst_axis] = source_modes[rank - 1 - src_axis];
+    }
+  }
   auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
   auto src_modes =
       GetNDDMAStorageModes(op.src, src_range, src_wide, packed, analyzer);
@@ -539,7 +553,8 @@ Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
 PrimExpr MakeNDDMACall(const AscendCopyNode &op, const LowerArgs &T,
                        const Array<Range> &src_range,
                        const Array<Range> &dst_range, const PrimExpr &has_data,
-                       const char *diagnostic, arith::Analyzer *analyzer) {
+                       arith::Analyzer *analyzer,
+                       const char *ordinary_diagnostic = nullptr) {
   auto arch = T.target->GetAttr<ffi::String>("arch");
   if (!arch || arch.value().empty()) {
     arch = T.target->GetAttr<ffi::String>("mcpu");
@@ -549,7 +564,9 @@ PrimExpr MakeNDDMACall(const AscendCopyNode &op, const LowerArgs &T,
                              ? std::string(arch.value())
                              : (env_arch && *env_arch ? env_arch : "dav-3510");
   ICHECK_EQ(npu_arch, "dav-3510")
-      << diagnostic << " NDDMA requires the dav-3510 AscendC target.";
+      << (ordinary_diagnostic ? ordinary_diagnostic
+                              : "Explicit axis permutation.")
+      << " NDDMA requires the dav-3510 AscendC target.";
   ICHECK_EQ(op.data_select, 0) << "NDDMA copy does not support row padding";
   ICHECK_EQ(op.transpose, 0) << "NDDMA copy requires matching axis order";
   ICHECK(IsNDDMADataType(op.src->dtype) && op.src->dtype == op.dst->dtype)
@@ -619,14 +636,16 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   PrimExpr l2_cache_ctrl = I(op.L2CacheCtrlOr(0));
 
   PrimExpr call;
-  if (use_row_dma) {
+  if (op.ExplicitNDDMAName()) {
+    call = MakeNDDMACall(op, T, src_range, dst_range, has_data, analyzer);
+  } else if (use_row_dma) {
     auto ordinary = PlanMTECopy(src_region, dst_region, analyzer);
     if (const auto *diagnostic = std::get_if<const char *>(&ordinary)) {
       ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
           << *diagnostic << " Source ranges: " << src_range
           << ", destination ranges: " << dst_range;
-      call = MakeNDDMACall(op, T, src_range, dst_range, has_data, *diagnostic,
-                           analyzer);
+      call = MakeNDDMACall(op, T, src_range, dst_range, has_data, analyzer,
+                           *diagnostic);
     } else {
       MTECopy2D plan = std::get<MTECopy2D>(ordinary);
 
@@ -1344,22 +1363,27 @@ struct AscendCopyImpl {
 
   static Stmt Lower(const AscendCopyNode &op, const LowerArgs &T,
                     arith::Analyzer *analyzer) {
+    const bool in_simt_vf = IsInsideSimtVF(T);
+    const DMAPath dma_path = GetDMAPath(op.src, op.dst);
+    if (const char *feature = op.ExplicitNDDMAName()) {
+      ICHECK(!in_simt_vf) << "NDDMA " << feature
+                          << " is not supported inside T.SimtVF";
+      ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
+          << "NDDMA " << feature << " requires AscendC GM-to-UB copy";
+      return LowerDMACopy(op, T, analyzer, dma_path);
+    }
     ICHECK(!IsL0SFBuffer(op.src))
         << "L0 SF handles can only be read by gemm_blockscaled";
     if (IsL0SFBuffer(op.dst)) {
-      DMAPath dma_path = GetDMAPath(op.src, op.dst);
       ICHECK(dma_path == DMAPath::kL1ToL0ASF || dma_path == DMAPath::kL1ToL0BSF)
           << "Ascend MX scale-factor copy expects an L1 source and an "
              "L0A/L0B SF handle destination, got "
           << op.src.scope() << " -> " << op.dst.scope();
       return LowerMxSfLoad(op, T, analyzer, dma_path == DMAPath::kL1ToL0ASF);
     }
-    if (!IsInsideSimtVF(T) && !IsLocalBuffer(op.src) &&
-        !IsLocalBuffer(op.dst)) {
-      DMAPath dma_path = GetDMAPath(op.src, op.dst);
-      if (dma_path != DMAPath::kNone) {
-        return LowerDMACopy(op, T, analyzer, dma_path);
-      }
+    if (!in_simt_vf && !IsLocalBuffer(op.src) && !IsLocalBuffer(op.dst) &&
+        dma_path != DMAPath::kNone) {
+      return LowerDMACopy(op, T, analyzer, dma_path);
     }
 
     return LowerAscendNormalCopy(op, T, analyzer);
@@ -1386,6 +1410,23 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
   node->nd2nz = int_or("nd2nz", 0);
   node->dual_dst_ctl = int_or("dual_dst_ctl", 0);
   node->transpose = int_or("transpose", 0);
+  if (auto value = node->annotations.Get("permute")) {
+    auto permutation = Downcast<Array<Integer>>(value.value());
+    size_t rank = node->src_range.size();
+    ICHECK_EQ(permutation.size(), rank);
+    ICHECK_EQ(node->dst_range.size(), rank);
+    ICHECK_EQ(node->transpose, 0)
+        << "Ascend T.copy permute and transpose=True are mutually exclusive";
+    std::vector<bool> seen(rank, false);
+    for (const Integer &axis : permutation) {
+      ICHECK(axis->value >= 0 && static_cast<size_t>(axis->value) < rank &&
+             !seen[axis->value])
+          << "Ascend T.copy permute must contain each nonnegative region axis "
+             "exactly once";
+      seen[axis->value] = true;
+    }
+    node->permute = permutation;
+  }
   node->data_select = int_or("data_select", 0);
   node->mx_sf_data = std::nullopt;
   node->l2_cache_ctrl = std::nullopt;

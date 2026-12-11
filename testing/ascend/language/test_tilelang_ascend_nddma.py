@@ -161,3 +161,60 @@ def test_nddma_scheduled_empty_slice_preserves_initialized_ub():
     assert "asc_sync_wait(PIPE_MTE2, PIPE_MTE3" in source
     assert "asc_sync();" not in source
     torch.testing.assert_close(kernel(src, initial), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize(
+    "shape,order",
+    [((3, 8), (1, 0)), ((2, 3, 4, 5, 8), (4, 2, 0, 3, 1))],
+    ids=["matrix", "five-dimensional"],
+)
+def test_nddma_permute_device(shape, order):
+    tile = tuple(shape[axis] for axis in order)
+
+    @T.prim_func
+    def main(src: T.Tensor(shape, "float32"), out: T.Tensor(tile, "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared(tile, "float32")
+            T.copy(src, ub, permute=order)
+            T.copy(ub, out)
+
+    src = torch.arange(math.prod(shape), dtype=torch.float32, device="npu").reshape(shape)
+    kernel = tilelang.compile(main, out_idx=-1, target="ascend")
+    assert kernel.get_kernel_source().count("asc_ndim_copy_gm2ub(") == 1
+    torch.testing.assert_close(kernel(src), src.permute(order), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+def test_nddma_permute_tail_preserves_ub_neighbors():
+    @T.prim_func
+    def main(src: T.Tensor((5, 8), "float32"), initial: T.Tensor((8, 4), "float32"), out: T.Tensor((8, 4), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((8, 4), "float32")
+            T.copy(initial, ub)
+            T.copy(src[3:7, :], ub, permute=(1, 0))
+            T.copy(ub, out)
+
+    src = torch.arange(40, dtype=torch.float32, device="npu").reshape(5, 8)
+    initial = torch.full((8, 4), -123, dtype=torch.float32, device="npu")
+    expected = initial.clone()
+    expected[:, :2].copy_(src[3:5].transpose(0, 1))
+    kernel = tilelang.compile(main, out_idx=-1, target="ascend")
+    assert kernel.get_kernel_source().count("asc_ndim_copy_gm2ub(") == 1
+    torch.testing.assert_close(kernel(src, initial), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+def test_nddma_permute_packed_fp4_device():
+    @T.prim_func
+    def main(src: T.Tensor((2, 3, 32), T.float4_e2m1fn), out: T.Tensor((3, 2, 32), T.float4_e2m1fn)):
+        with T.Kernel(1):
+            ub = T.alloc_shared((3, 2, 32), T.float4_e2m1fn)
+            T.copy(src, ub, permute=(1, 0, 2))
+            T.copy(ub, out)
+
+    data = torch.arange(96, dtype=torch.uint8).reshape(2, 3, 16).to("npu")
+    kernel = tilelang.compile(main, out_idx=-1, target="ascend")
+    assert kernel.get_kernel_source().count("asc_ndim_copy_gm2ub(") == 1
+    actual = kernel(data.view(torch.float4_e2m1fn_x2)).view(torch.uint8)
+    torch.testing.assert_close(actual, data.permute(1, 0, 2), rtol=0, atol=0)
