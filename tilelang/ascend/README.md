@@ -247,6 +247,21 @@ permutation follows the usual copy path. `permute` is mutually exclusive with
 policy above and does not support row padding, `T.Stage`, or `T.Pipelined`.
 Packed FP4 requires the innermost axis to stay in place.
 
+### Broadcast during GM-to-UB copies
+
+Use `T.copy(gm_row, ub_tile, broadcast=True)` to copy a `(1, 4)` GM
+slice into a `(3, 4)` UB tile. Multiple axes can expand in the same copy,
+for example `(1, 4, 1)` into `(3, 4, 8)`. Regions must have equal rank.
+Each axis must have matching extents or expand from a singleton source
+extent. NDDMA uses zero source stride on the expanded axes, with at most
+five active axes and statically known transfer lengths and strides.
+
+The two regions must be in bounds and use the same supported non-FP4
+dtype. Target writes must be non-overlapping. Actual expansion is
+unsupported inside `T.Stage` and `T.Pipelined`, and the broadcast option
+cannot be combined with `permute`, `transpose=True`, or row padding.
+Equal extents follow the usual copy path.
+
 ### Batched GM-to-L1 copies
 
 With the Ascend C target, `T.copy` can transfer a three-dimensional

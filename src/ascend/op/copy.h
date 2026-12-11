@@ -14,6 +14,7 @@
 #include "op/copy.h"
 
 #include <tvm/ir/cow.h>
+#include <vector>
 
 namespace tvm {
 namespace tl {
@@ -32,8 +33,9 @@ public:
   int nd2nz{0};        // "nd2nz"
   int dual_dst_ctl{0}; // "dual_dst_ctl": L0C->UB dual-destination mode
   int transpose{0};    // "transpose": GM->L1 dn2nz / L1->L0 transpose request
-  Array<Integer> permute; // "permute": destination-to-source axis map
-  int data_select{0};     // "data_select": GM->UB hardware right-padding
+  Array<Integer> permute;           // "permute": destination-to-source axis map
+  std::vector<bool> broadcast_axes; // Indexed by the original region axis.
+  int data_select{0}; // "data_select": GM->UB hardware right-padding
   // Canonical allocation buffer selected from alloc_l0*_sf's IR binding.
   // Leading indices already include any materialized physical versions.
   Optional<Buffer> mx_sf_data;
@@ -46,6 +48,9 @@ public:
   const char *ExplicitNDDMAName() const {
     if (!permute.empty()) {
       return "permute";
+    }
+    if (!broadcast_axes.empty()) {
+      return "broadcast";
     }
     return nullptr;
   }

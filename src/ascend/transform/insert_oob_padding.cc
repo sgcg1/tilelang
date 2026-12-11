@@ -415,6 +415,12 @@ private:
           << " via NDDMA is not supported inside T.Stage or T.Pipelined";
     }
 
+    if (!copy->broadcast_axes.empty()) {
+      // Keep distinct extents for the planner until clipping supports
+      // broadcast.
+      return GetRef<Stmt>(op);
+    }
+
     ascend::DMAPath dma_path = ascend::GetDMAPath(copy->src, copy->dst);
     // Only GM-facing paths need semantic range clamping. All DMA paths receive
     // their empty-tile guard later in LowerDMACopy.

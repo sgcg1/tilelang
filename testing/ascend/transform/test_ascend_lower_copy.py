@@ -381,8 +381,179 @@ def test_nddma_permute_cycle_uses_destination_axis_order():
     _equal(copy.args[2:17], [3, 2, 4, 1, 1, 4, 12, 1, 0, 0, 1, 3, 6, 0, 0])
 
 
+def test_nddma_broadcast_row_geometry():
+    src = tirx.decl_buffer((1, 4), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst, broadcast=True, clamp=True), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:], [4, 3, 1, 1, 1, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 4, 0])
+    _equal(copy.args[0].args[2:], [0, 12, 2])
+    _equal(copy.args[1].args[2:], [0, 4, 1])
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enable", "disable"])
+def test_nddma_broadcast_annotations_override_keyword(enabled):
+    src = tirx.decl_buffer((1, 4), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    if enabled:
+        after = _lower(src, dst, broadcast=False, annotations={"broadcast": True})
+        (copy,) = calls(after, "tl.ascend_nddma_gm_to_ubuf")
+        _equal(copy.args[2:4], [4, 3])
+    else:
+        with pytest.raises(ValueError, match="element count mismatch"):
+            _lower(src, dst, broadcast=True, annotations={"broadcast": False})
+
+
+def test_nddma_permute_annotations_override_keyword():
+    src = tirx.decl_buffer((2, 3, 4), "float32", name="src")
+    dst = tirx.decl_buffer((4, 2, 3), "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst, permute=(0, 1, 2), annotations={"permute": (2, 0, 1)}), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:17], [3, 2, 4, 1, 1, 4, 12, 1, 0, 0, 1, 3, 6, 0, 0])
+
+
+@pytest.mark.parametrize(
+    "src_shape,dst_shape,dtype,scope,match",
+    [
+        ((4,), (3, 4), "float32", "shared.dyn", "matching region ranks"),
+        ((2, 4), (3, 4), "float32", "shared.dyn", "cannot broadcast axis 0 from 2 to 3"),
+        ((1, 4), (3, 4), "float4_e2m1fn", "shared.dyn", "packed FP4"),
+        ((1, 4), (3, 4), "float32", "global", "only for GM"),
+    ],
+    ids=["rank", "nonsingleton", "fp4", "non-ub"],
+)
+def test_nddma_broadcast_rejects_incompatible_regions(src_shape, dst_shape, dtype, scope, match):
+    src = tirx.decl_buffer(src_shape, dtype, name="src")
+    dst = tirx.decl_buffer(dst_shape, dtype, name="dst", scope=scope)
+    with pytest.raises(ValueError, match=match):
+        _lower(src, dst, broadcast=True)
+
+
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        ({"permute": (0, 1)}, "axis permutation are mutually exclusive"),
+        ({"transpose": True}, "axis permutation are mutually exclusive"),
+        ({"pad_value": 0}, "does not support row padding"),
+        ({"data_select": True}, "does not support row padding"),
+    ],
+    ids=["permute", "transpose", "pad-value", "data-select"],
+)
+def test_nddma_broadcast_rejects_conflicting_options(options, match):
+    src = tirx.decl_buffer((1, 4), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    with pytest.raises(ValueError, match=match):
+        _lower(src, dst, broadcast=True, **options)
+
+
+@pytest.mark.parametrize("endpoint", ["src", "dst", "dynamic-src"])
+def test_nddma_broadcast_rejects_unproven_region_bounds(endpoint):
+    src = tirx.decl_buffer((2, 4), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    src_start = 2 if endpoint == "src" else 0
+    if endpoint == "dynamic-src":
+        src_start = tirx.max(tirx.Var("row", "int32"), 0)
+    src_region = _region(src, (1, 4), (src_start, 0))
+    dst_region = _region(dst, (3, 4), (int(endpoint == "dst"), 0))
+    buffer = "dst" if endpoint == "dst" else "src"
+    with pytest.raises(tvm.error.InternalError, match=f"NDDMA slice exceeds buffer {buffer} on axis 0"):
+        _lower(src, dst, src_region, dst_region, broadcast=True, clamp=True)
+
+
+def test_nddma_broadcast_with_nonzero_origins():
+    src = tirx.decl_buffer((3, 8), "float32", name="src")
+    dst = tirx.decl_buffer((5, 8), "float32", name="dst", scope="shared.dyn")
+    src_region = _region(src, (1, 4), (1, 2))
+    dst_region = _region(dst, (3, 4), (1, 3))
+    (copy,) = calls(_lower(src, dst, src_region, dst_region, broadcast=True, clamp=True), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[0].args[2:], [11, 20, 2])
+    _equal(copy.args[1].args[2:], [10, 4, 1])
+
+
+@pytest.mark.parametrize("rank", [5, 6])
+def test_nddma_broadcast_active_axis_limit(rank):
+    src = tirx.decl_buffer((1,) * rank, "uint8", name="src")
+    dst = tirx.decl_buffer((2,) * rank, "uint8", name="dst", scope="shared.dyn")
+    if rank == 6:
+        with pytest.raises(tvm.error.InternalError, match="at most five active axes"):
+            _lower(src, dst, broadcast=True)
+    else:
+        (copy,) = calls(_lower(src, dst, broadcast=True), "tl.ascend_nddma_gm_to_ubuf")
+        _equal(copy.args[2:12], [2] * 5 + [0] * 5)
+
+
+@pytest.mark.parametrize("field,index,limit", [("count", 2, (1 << 20) - 1), ("src", 8, (1 << 40) - 1), ("dst", 13, (1 << 20) - 1)])
+@pytest.mark.parametrize("exceeds", [False, True], ids=["at-limit", "above-limit"])
+def test_nddma_broadcast_hardware_field_limits(field, index, limit, exceeds):
+    value = limit + int(exceeds)
+    src_shape = (2, 1) if field == "src" else (1, 1)
+    dst_shape = (1, value) if field == "count" else (2, 2)
+    src_strides = (tirx.IntImm("int64", value), 1) if field == "src" else None
+    dst_strides = (value, 1) if field == "dst" else None
+    src = tirx.decl_buffer(src_shape, "uint8", name="src", strides=src_strides)
+    dst = tirx.decl_buffer(dst_shape, "uint8", name="dst", strides=dst_strides, scope="shared.dyn")
+    if exceeds:
+        match = "requires matching lengths" if field == "count" else "stride exceeds the instruction range"
+        with pytest.raises(tvm.error.InternalError, match=match):
+            _lower(src, dst, broadcast=True)
+    else:
+        (copy,) = calls(_lower(src, dst, broadcast=True), "tl.ascend_nddma_gm_to_ubuf")
+        _equal([copy.args[index]], [limit])
+
+
+def test_nddma_broadcast_multiple_axes_geometry():
+    src = tirx.decl_buffer((1, 4, 1), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4, 8), "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst, broadcast=True, clamp=True), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:], [8, 4, 3, 1, 1, 0, 1, 0, 0, 0, 1, 8, 32, 0, 0, 4, 0])
+    _equal(copy.args[0].args[2:], [0, 96, 2])
+    _equal(copy.args[1].args[2:], [0, 4, 1])
+
+
+@pytest.mark.parametrize("context", ["stage", "pipelined"])
+def test_nddma_broadcast_pipeline_rejection_through_lower(context):
+    @T.prim_func
+    def main(src: T.Tensor((1, 4, 1), "float32"), dst: T.Tensor((2, 3, 4, 8), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((3, 4, 8), "float32")
+            if context == "stage":
+                with T.Stage(0):
+                    T.copy(src, ub, broadcast=True)
+                T.copy(ub, dst[0, :, :, :])
+            else:
+                for i in T.Pipelined(2, num_stages=2):
+                    T.copy(src, ub, broadcast=True)
+                    T.copy(ub, dst[i, :, :, :])
+
+    with pytest.raises(tvm.error.InternalError, match=r"T\.copy broadcast via NDDMA is not supported inside T\.Stage or T\.Pipelined"):
+        tilelang.lower(main, target="ascend", enable_device_compile=False)
+
+
+def test_nddma_broadcast_identity_uses_ordinary_dma():
+    src = tirx.decl_buffer((3, 4), "float32", name="src")
+    dst = tirx.decl_buffer((3, 4), "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst, broadcast=True), "tl.ascend_copy_gm_to_ubuf")
+    _equal(copy.args[3:5], [1, 48])
+
+
 @pytest.mark.parametrize("auto_schedule", [True, False], ids=["scheduled", "unscheduled"])
-def test_nddma_permute_uses_row70_sync_policy(auto_schedule):
+def test_nddma_broadcast_row_sync_policy(auto_schedule):
+    @T.prim_func
+    def main(src: T.Tensor((1, 4), "float32"), dst: T.Tensor((3, 4), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((3, 4), "float32")
+            T.copy(src, ub, broadcast=True)
+            T.copy(ub, dst)
+
+    with tvm.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE.value: auto_schedule}):
+        source = tilelang.lower(main, target="ascend", enable_device_compile=False).kernel_source
+    before, after = source.split("asc_ndim_copy_gm2ub(")
+    assert ("asc_sync();" in before) == (not auto_schedule)
+    assert ("asc_sync();" in after) == (not auto_schedule)
+    if auto_schedule:
+        assert "asc_sync_wait(PIPE_MTE2, PIPE_MTE3" in after
+
+
+@pytest.mark.parametrize("auto_schedule", [True, False], ids=["scheduled", "unscheduled"])
+def test_nddma_permute_sync_policy(auto_schedule):
     @T.prim_func
     def main(src: T.Tensor((4, 8), "float32"), dst: T.Tensor((8, 4), "float32")):
         with T.Kernel(1):

@@ -10,6 +10,41 @@ import tilelang.ascend.language as T
 
 
 @tilelang.testing.requires_ascend
+def test_nddma_broadcast_row_device():
+    @T.prim_func
+    def main(src: T.Tensor((1, 4), "float32"), out: T.Tensor((3, 4), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((3, 4), "float32")
+            T.copy(src, ub, broadcast=True)
+            T.copy(ub, out)
+
+    src = torch.tensor([[10.0, -20.0, 30.0, -40.0]], device="npu")
+    kernel = tilelang.compile(main, out_idx=-1, target="ascend")
+    assert kernel.get_kernel_source().count("asc_ndim_copy_gm2ub(") == 1
+    torch.testing.assert_close(kernel(src), src.expand(3, 4), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize(
+    "source_shape,tile",
+    [((1, 1, 8), (2, 3, 8)), ((1, 4, 1), (3, 4, 8))],
+    ids=["two-outer-axes", "outer-and-innermost"],
+)
+def test_nddma_broadcast_multiple_axes_device(source_shape, tile):
+    @T.prim_func
+    def main(src: T.Tensor(source_shape, "float32"), out: T.Tensor(tile, "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared(tile, "float32")
+            T.copy(src, ub, broadcast=True)
+            T.copy(ub, out)
+
+    src = torch.arange(math.prod(source_shape), dtype=torch.float32, device="npu").reshape(source_shape)
+    kernel = tilelang.compile(main, out_idx=-1, target="ascend")
+    assert kernel.get_kernel_source().count("asc_ndim_copy_gm2ub(") == 1
+    torch.testing.assert_close(kernel(src), src.expand(tile), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dtype", ["uint8", "int16", "float32"])
 def test_nddma_five_dimensional_slice(dtype):
     shape = (4, 4, 4, 4, 32)
