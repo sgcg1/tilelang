@@ -227,6 +227,11 @@ def _normalize_l2_cache_ctrl(value: int | str | tirx.IntImm | tirx.StringImm | N
     raise TypeError(f"l2_cache_ctrl must be int, str, or None, got {type(value)}")
 
 
+def _require_gm_to_ub_copy(src: tirx.BufferRegion, dst: tirx.BufferRegion, feature: str) -> None:
+    if src.buffer.scope() != "global" or dst.buffer.scope() not in ("shared", "shared.dyn"):
+        raise ValueError(f"Ascend T.copy {feature} is supported only for GM→UB")
+
+
 def _resolve_copy_permutation(
     src: BufferLikeType, dst: BufferLikeType, permute: tuple[int, ...]
 ) -> tuple[tirx.BufferRegion, tirx.BufferRegion] | None:
@@ -243,8 +248,7 @@ def _resolve_copy_permutation(
     dst_region = to_buffer_region(dst)
     if len(dst_region.region) != rank:
         raise ValueError("Ascend T.copy permute requires matching region ranks")
-    if src_region.buffer.scope() != "global" or dst_region.buffer.scope() not in ("shared", "shared.dyn"):
-        raise ValueError("Ascend T.copy permute is supported only for GM→UB")
+    _require_gm_to_ub_copy(src_region, dst_region, "permute")
     analyzer = arith.Analyzer()
     for dst_axis, src_axis in enumerate(permute):
         if not analyzer.can_prove_equal(src_region.region[src_axis].extent, dst_region.region[dst_axis].extent):
@@ -256,6 +260,27 @@ def _resolve_copy_permutation(
     return src_region, dst_region
 
 
+def _resolve_copy_broadcast(src: BufferLikeType, dst: BufferLikeType) -> tuple[tirx.BufferRegion, tirx.BufferRegion, list[int]] | None:
+    """Return the two regions and the expanded axes, or None for a regular copy."""
+    src_region, dst_region = to_buffer_region(src), to_buffer_region(dst)
+    if len(src_region.region) != len(dst_region.region):
+        raise ValueError("Ascend T.copy broadcast requires matching region ranks")
+    analyzer = arith.Analyzer()
+    axes = []
+    for axis, (source, dest) in enumerate(zip(src_region.region, dst_region.region)):
+        if analyzer.can_prove_equal(source.extent, dest.extent):
+            continue
+        if not analyzer.can_prove_equal(source.extent, 1) or not analyzer.can_prove(dest.extent > 1):
+            raise ValueError(f"Ascend T.copy cannot broadcast axis {axis} from {source.extent} to {dest.extent}")
+        axes.append(axis)
+    if axes:
+        _require_gm_to_ub_copy(src_region, dst_region, "broadcast")
+        if str(src_region.buffer.dtype) == "float4_e2m1fn":
+            raise ValueError("Ascend T.copy broadcast does not yet support packed FP4")
+        return src_region, dst_region, axes
+    return None
+
+
 def copy(  # noqa: A001
     src: BufferLikeType,
     dst: BufferLikeType,
@@ -263,6 +288,7 @@ def copy(  # noqa: A001
     coalesced_width: int | None = None,
     transpose: bool = False,
     permute: tuple[int, ...] | None = None,
+    broadcast: bool = False,
     l0_pitch: int | tirx.PrimExpr | None = None,
     l2_cache_ctrl: int | str | None = None,
     unit_flag_ctrl: int | tirx.PrimExpr | None = None,
@@ -310,6 +336,8 @@ def copy(  # noqa: A001
         permute (tuple[int, ...] | None, keyword-only): GM→UB axis order.
             Entry j selects the source axis for destination axis j. Fixed
             axes remain in the numbering. Mutually exclusive with transpose.
+        broadcast (bool, keyword-only): Expand singleton axes during an
+            in-bounds, same-rank, non-FP4 GM→UB copy.
         l0_pitch (int | PrimExpr | None, keyword-only): L0 matrix pitch in
             16-element M/N fractal blocks, not bytes or an inter-block gap.
             For L1→L0A/L0B, overrides the destination pitch; for L0C→UB/GM,
@@ -344,6 +372,15 @@ def copy(  # noqa: A001
     """
     ann = _normalize_annotations(annotations)
     permute = ann.pop("permute", permute)
+    if broadcast:
+        if permute is not None or transpose or ann.get("transpose", 0):
+            raise ValueError("Ascend T.copy broadcast and axis permutation are mutually exclusive")
+        if pad_value is not None or data_select or ann.get("data_select", 0):
+            raise ValueError("Ascend T.copy broadcast does not support row padding")
+        resolved = _resolve_copy_broadcast(src, dst)
+        if resolved is not None:
+            src, dst, axes = resolved
+            ann["broadcast_axes"] = [tirx.IntImm("int32", axis) for axis in axes]
     if permute is not None:
         if transpose or ann.get("transpose", 0):
             raise ValueError("Ascend T.copy permute and transpose=True are mutually exclusive")
@@ -432,8 +469,8 @@ def copy(  # noqa: A001
     if data_select and "data_select" not in ann:
         ann["data_select"] = tirx.IntImm("int32", 1)
 
-    if "permute" in ann:
-        # Keep each region in its own axis order for the permuted copy.
+    if "permute" in ann or "broadcast_axes" in ann:
+        # Preserve the geometry of each region for NDDMA.
         return tirx.call_intrin(
             "handle",
             tirx.op.Op.get("tl.tileop.ascend_copy"),

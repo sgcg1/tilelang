@@ -420,13 +420,14 @@ bool IsNDDMADataType(DataType dtype) {
 struct NDDMAAxis {
   int64_t size;
   int64_t stride;
+  bool broadcast{false};
 };
 
-std::vector<NDDMAAxis> GetNDDMAStorageModes(const Buffer &buffer,
-                                            const Array<Range> &ranges,
-                                            const StridedLayout &layout,
-                                            bool packed,
-                                            arith::Analyzer *analyzer) {
+std::vector<NDDMAAxis>
+GetNDDMAStorageModes(const Buffer &buffer, const Array<Range> &ranges,
+                     const StridedLayout &layout, bool packed,
+                     arith::Analyzer *analyzer,
+                     const std::vector<bool> &broadcast_axes = {}) {
   auto wide = [](PrimExpr value) { return cast(DataType::Int(64), value); };
   auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
   auto constant = [&](const PrimExpr &expr, const char *field) {
@@ -455,6 +456,11 @@ std::vector<NDDMAAxis> GetNDDMAStorageModes(const Buffer &buffer,
         << mode.axis;
     bool innermost = mode.axis == static_cast<int>(ranges.size()) - 1;
     int64_t size = constant(mode.size, "axis length");
+    if (!broadcast_axes.empty() && broadcast_axes[mode.axis]) {
+      ICHECK_EQ(size, 1) << "NDDMA broadcast requires a singleton source axis";
+      modes.push_back({size, 0, true});
+      continue;
+    }
     if (size == 1 && (!packed || !innermost)) {
       continue;
     }
@@ -484,6 +490,19 @@ Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
   int elem_bits = op.src->dtype.bits();
   bool packed = op.src->dtype.is_float4_e2m1fn();
   int bytes = packed ? 1 : elem_bits / 8;
+  if (!op.broadcast_axes.empty()) {
+    ICHECK(!packed) << "NDDMA broadcast does not yet support packed FP4";
+    for (size_t axis = 0; axis < src_range.size(); ++axis) {
+      if (op.broadcast_axes[axis]) {
+        ICHECK(analyzer->CanProve(dst_range[axis]->extent > 1))
+            << "NDDMA broadcast requires an expanded destination axis " << axis;
+      } else {
+        ICHECK(analyzer->CanProveEqual(src_range[axis]->extent,
+                                       dst_range[axis]->extent))
+            << "NDDMA broadcast requires equal extents on axis " << axis;
+      }
+    }
+  }
   auto src_wide = StridedLayout::FromBufferRange(op.src, src_range, elem_bits,
                                                  IndexWidth::k64);
   auto dst_wide = StridedLayout::FromBufferRange(op.dst, dst_range, elem_bits,
@@ -503,8 +522,8 @@ Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
     }
   }
   auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
-  auto src_modes =
-      GetNDDMAStorageModes(op.src, src_range, src_wide, packed, analyzer);
+  auto src_modes = GetNDDMAStorageModes(op.src, src_range, src_wide, packed,
+                                        analyzer, op.broadcast_axes);
   auto dst_modes =
       GetNDDMAStorageModes(op.dst, dst_range, dst_wide, packed, analyzer);
   ICHECK(src_modes.size() == dst_modes.size() && src_modes.size() <= 5)
@@ -514,12 +533,14 @@ Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
   int64_t src_span = 1, dst_span = 1;
   std::vector<PrimExpr> args(kNDDMACallArgCount, I64(0));
   for (size_t axis = 0; axis < src_modes.size(); ++axis) {
-    auto [size, src_stride] = src_modes[axis];
-    auto [dst_size, dst_stride] = dst_modes[axis];
+    auto [src_size, src_stride, broadcast] = src_modes[axis];
+    int64_t dst_size = dst_modes[axis].size;
+    int64_t dst_stride = dst_modes[axis].stride;
+    int64_t size = broadcast ? dst_size : src_size;
     ICHECK(size == dst_size && size > 0 && size <= kCountLimit)
         << "NDDMA axis " << axis << " requires matching lengths in [1, "
         << kCountLimit << "], got " << size << " and " << dst_size;
-    ICHECK(src_stride > 0 && src_stride <= kSourceStrideLimit &&
+    ICHECK((broadcast || src_stride > 0) && src_stride <= kSourceStrideLimit &&
            dst_stride > 0 && dst_stride <= kCountLimit)
         << "NDDMA stride exceeds the instruction range on axis " << axis;
     ICHECK_GE(dst_stride, dst_span)
@@ -564,8 +585,10 @@ PrimExpr MakeNDDMACall(const AscendCopyNode &op, const LowerArgs &T,
                              ? std::string(arch.value())
                              : (env_arch && *env_arch ? env_arch : "dav-3510");
   ICHECK_EQ(npu_arch, "dav-3510")
-      << (ordinary_diagnostic ? ordinary_diagnostic
-                              : "Explicit axis permutation.")
+      << (ordinary_diagnostic
+              ? ordinary_diagnostic
+              : (op.permute.empty() ? "Explicit axis broadcast."
+                                    : "Explicit axis permutation."))
       << " NDDMA requires the dav-3510 AscendC target.";
   ICHECK_EQ(op.data_select, 0) << "NDDMA copy does not support row padding";
   ICHECK_EQ(op.transpose, 0) << "NDDMA copy requires matching axis order";
@@ -1366,10 +1389,13 @@ struct AscendCopyImpl {
     const bool in_simt_vf = IsInsideSimtVF(T);
     const DMAPath dma_path = GetDMAPath(op.src, op.dst);
     if (const char *feature = op.ExplicitNDDMAName()) {
-      ICHECK(!in_simt_vf) << "NDDMA " << feature
-                          << " is not supported inside T.SimtVF";
+      const bool permute = !op.permute.empty();
+      ICHECK(!in_simt_vf)
+          << (permute ? "NDDMA permute is not supported inside T.SimtVF"
+                      : "NDDMA broadcast requires AscendC GM-to-UB DMA");
       ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
-          << "NDDMA " << feature << " requires AscendC GM-to-UB copy";
+          << "NDDMA " << feature << " requires AscendC GM-to-UB "
+          << (permute ? "copy" : "DMA");
       return LowerDMACopy(op, T, analyzer, dma_path);
     }
     ICHECK(!IsL0SFBuffer(op.src))
@@ -1428,6 +1454,22 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
     node->permute = permutation;
   }
   node->data_select = int_or("data_select", 0);
+  if (auto value = node->annotations.Get("broadcast_axes")) {
+    auto axes = Downcast<Array<Integer>>(value.value());
+    size_t rank = node->src_range.size();
+    ICHECK_EQ(rank, node->dst_range.size());
+    ICHECK(!axes.empty()) << "NDDMA broadcast requires at least one axis";
+    ICHECK(node->permute.empty() && node->transpose == 0 &&
+           node->data_select == 0)
+        << "NDDMA broadcast is incompatible with axis permutation or padding";
+    node->broadcast_axes.assign(rank, false);
+    for (const Integer &axis : axes) {
+      ICHECK(axis->value >= 0 && static_cast<size_t>(axis->value) < rank &&
+             !node->broadcast_axes[axis->value])
+          << "NDDMA broadcast axes must be distinct and in range";
+      node->broadcast_axes[axis->value] = true;
+    }
+  }
   node->mx_sf_data = std::nullopt;
   node->l2_cache_ctrl = std::nullopt;
   if (auto val = node->annotations.Get("l2_cache_ctrl")) {
