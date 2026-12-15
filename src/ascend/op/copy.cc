@@ -106,11 +106,20 @@ PrimExpr NormalizeFloat4ByteViewPtr(const Buffer &buf,
   int storage_bits = storage_dtype.bits() * storage_dtype.lanes();
   ICHECK_EQ(storage_bits % 8, 0)
       << "FP4 view requires byte-addressable storage, got " << storage_dtype;
+  PrimExpr offset = Float4StorageBytes(logical_offset, buf->dtype);
+  PrimExpr extent = Float4StorageBytes(logical_extent, buf->dtype);
+  PrimExpr mask = make_const(DataType::Int(32), rw_mask);
+  if (!IsGlobalBuffer(buf)) {
+    // Keep the physical byte view distinct from its layout-annotated owner
+    // until LowerAccessPtr. A raw data Var would select the owner's layout.
+    Buffer bytes(buf->data, DataType::Int(8), {extent}, {}, offset,
+                 buf->name, buf->data_alignment, 1, buf->buffer_type);
+    return Call(DataType::Handle(), tl::access_ptr(),
+                {BufferLoad(bytes, {make_zero(offset.dtype())}), extent, mask});
+  }
   return Call(DataType::Handle(), builtin::tvm_access_ptr(),
-              {TypeAnnotation(DataType::Int(8)), buf->data,
-               Float4StorageBytes(logical_offset, buf->dtype),
-               Float4StorageBytes(logical_extent, buf->dtype),
-               make_const(DataType::Int(32), rw_mask)});
+              {TypeAnnotation(DataType::Int(8)), buf->data, offset, extent,
+               mask});
 }
 
 // Map float32 source (L0C) + destination dtype → quant_pre hardware mode.

@@ -88,6 +88,25 @@ def test_ub_to_l1_strided_single_dma(dtype, bits, src_gap, dst_gap):
     _equal(copy.args[1].args[2:], ((2 + src_gap) * block, (8 + 3 * src_gap) * block, 1))
 
 
+def test_ub_to_l1_strided_fp4_views_ignore_storage_layouts():
+    from tilelang.layout import Layout
+
+    src = tirx.decl_buffer((5, 96), "int8", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((5, 128), "int8", name="dst", scope="shared.l1")
+    src_view = tirx.decl_buffer((5, 192), "float4_e2m1fn", data=src.data)
+    dst_view = tirx.decl_buffer((5, 256), "float4_e2m1fn", data=dst.data)
+    layouts = {
+        src: Layout((5, 96), lambda r, c: r * 96 + c + 32),
+        dst: Layout((5, 128), lambda r, c: r * 128 + c + 64),
+    }
+    after = _lower(src, dst, _region(src_view, (4, 128), (1, 0)), _region(dst_view, (4, 128), (1, 0)), layouts=layouts)
+    (copy,) = calls(after, "tl.ascend_copy_ubuf_to_cbuf")
+    _equal(copy.args[2:], (0, 4, 2, 1, 2))
+    for ptr, pitch, mask in ((copy.args[1], 96, 1), (copy.args[0], 128, 2)):
+        assert ptr.args[0].dtype == "int8"
+        _equal(ptr.args[2:], (pitch, 3 * pitch + 64, mask))
+
+
 def test_ub_to_l1_contiguous_preserves_dma_arguments():
     src = tirx.decl_buffer((4, 64), "uint8", scope="shared.dyn")
     dst = tirx.decl_buffer((4, 64), "uint8", scope="shared.l1")
