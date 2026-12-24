@@ -12,6 +12,36 @@ from tilelang.jit import kernel as jit_kernel
 from tilelang.transform import PassConfigKey
 
 
+@pytest.mark.parametrize("arch", ["dav-3510", "dav-9201"])
+def test_bisheng_optional_cvlink_flag(monkeypatch, arch):
+    flag = "--cce-disable-device-cvlink-mmap"
+    base = ["bisheng", f"--npu-arch={arch}", "--cce-aicore-only"]
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if flag in cmd:
+            return subprocess.CompletedProcess(cmd, 1, f"bisheng: error: unsupported option '{flag}'".encode())
+        return subprocess.CompletedProcess(cmd, 0, b"")
+
+    monkeypatch.setattr(bisheng.subprocess, "run", run)
+    bisheng._run_command(base + [flag], "", False, "device compilation")
+    assert calls == [base + [flag], base]
+
+
+def test_bisheng_keeps_unrelated_errors(monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, b"unsupported option '--other'")
+
+    monkeypatch.setattr(bisheng.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="unsupported option '--other'"):
+        bisheng._run_command(["bisheng", "--cce-disable-device-cvlink-mmap"], "", False, "device compilation")
+    assert len(calls) == 1
+
+
 def test_target_npu_arch_priority(monkeypatch):
     monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-env")
 

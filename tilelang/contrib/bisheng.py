@@ -165,9 +165,18 @@ def get_bisheng_compile_options(
     return result
 
 
+_CVLINK_MMAP_FLAG = "--cce-disable-device-cvlink-mmap"
+
+
 def _run_command(command: list[str], code: str, verbose: bool, stage: str) -> None:
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     output = py_str(proc.stdout)
+    # Some Bisheng releases reject this optional linker optimization on both A5 and A6.
+    if proc.returncode and f"unsupported option '{_CVLINK_MMAP_FLAG}'" in output and _CVLINK_MMAP_FLAG in command:
+        command = command.copy()
+        command.remove(_CVLINK_MMAP_FLAG)
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        output = py_str(proc.stdout)
     if verbose and output:
         print(output)
     if proc.returncode != 0:
@@ -225,7 +234,7 @@ def compile_ascend(
         find_bisheng_path(),
         *compile_options,
         "--cce-aicore-only",
-        "--cce-disable-device-cvlink-mmap",  # Avoid ld.lld mmap write amplification on distributed FS
+        _CVLINK_MMAP_FLAG,  # Avoid ld.lld mmap write amplification on distributed FS
         temp_code,
         "-o",
         file_target,
