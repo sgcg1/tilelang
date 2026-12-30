@@ -178,6 +178,36 @@ def test_dynamic_rows_keep_the_stride_across_a_fixed_middle_axis():
         assert bool(tvm.arith.Analyzer().simplify(condition)) == (count > 0)
 
 
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+@pytest.mark.parametrize("rows,valid", [(65535, True), (65536, False), (65537, False)])
+def test_mte_burst_count_uint16_limit(rows, valid, store):
+    src = tirx.decl_buffer((rows, 32), "uint8", name="src", strides=(32, 1), scope="shared.dyn" if store else "global")
+    dst = tirx.decl_buffer((rows, 32), "uint8", name="dst", strides=(32, 1), scope="global" if store else "shared.dyn")
+    if valid:
+        after = _lower(src, dst, _region(src, [rows, 1]), _region(dst, [rows, 1]))
+        symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
+        (copy,) = calls(after, symbol)
+        assert int(copy.args[3]) == rows
+        assert not calls(after, "tl.device_assert")
+    else:
+        with pytest.raises(tvm.error.InternalError, match="n_burst exceeds the uint16_t limit"):
+            _lower(src, dst, _region(src, [rows, 1]), _region(dst, [rows, 1]))
+
+
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+def test_dynamic_mte_burst_count_emits_runtime_guard(store):
+    rows = tirx.Var("rows", "int32")
+    src = tirx.decl_buffer((rows, 32), "uint8", name="src", strides=(32, 1), scope="shared.dyn" if store else "global")
+    dst = tirx.decl_buffer((rows, 32), "uint8", name="dst", strides=(32, 1), scope="global" if store else "shared.dyn")
+    after = _lower(src, dst, _region(src, [rows, 1]), _region(dst, [rows, 1]))
+    symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
+    assert len(calls(after, symbol)) == 1
+    (guard,) = calls(after, "tl.device_assert")
+    condition = guard.args[0]
+    assert bool(tvm.arith.Analyzer().simplify(tirx.stmt_functor.substitute(condition, {rows: 65535})))
+    assert not bool(tvm.arith.Analyzer().simplify(tirx.stmt_functor.substitute(condition, {rows: 65536})))
+
+
 def test_fixed_outer_axis_affects_the_pointer_but_not_the_l1_row_pitch():
     group = tirx.Var("group", "int32")
     src = tirx.decl_buffer((4, 16, 64), "bfloat16", name="src", strides=(2000, 80, 1))

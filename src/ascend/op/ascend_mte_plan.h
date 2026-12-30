@@ -28,6 +28,8 @@ namespace tl {
 
 using namespace tirx;
 
+inline constexpr int64_t kAscendMTEMaxBurstCount = 65535;
+
 /// Convert a logical element count into the byte count used by MTE copy
 /// descriptors. Sub-byte dtypes such as float4_e2m1fn are packed in Ascend
 /// storage (1 byte / 2 logical elements), so the byte count is
@@ -433,6 +435,14 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
     src_stride_elems = src.modes[1].stride;
     dst_stride_elems = dst.modes[1].stride;
   }
+
+  // A6's GM<->UB MTE descriptors encode the burst count as uint16_t.  Reject
+  // statically provable overflows here instead of letting the C API silently
+  // truncate 65536 to zero (or 65537 to one).  Dynamic counts are guarded by
+  // LowerDMACopy after this planner returns.
+  ICHECK(!analyzer->CanProve(n_rows > I(kAscendMTEMaxBurstCount)))
+      << "Ascend GM<->UB DMA n_burst exceeds the uint16_t limit of "
+      << kAscendMTEMaxBurstCount << ": " << n_rows;
 
   // A packed sub-byte row must contain a whole number of bytes. Otherwise MTE
   // rounds every row up and can overrun the packed destination.

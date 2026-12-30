@@ -452,8 +452,13 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   PrimExpr l2_cache_ctrl = I(op.L2CacheCtrlOr(0));
 
   PrimExpr call;
+  PrimExpr mte_n_rows;
+  bool needs_mte_burst_guard = false;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
     MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
+    mte_n_rows = plan.n_rows;
+    needs_mte_burst_guard =
+        !analyzer->CanProve(plan.n_rows <= I(kAscendMTEMaxBurstCount));
 
     PrimExpr plan_row_bytes =
         AscendMTEBytesFromElements(plan.row_elems, elem_bits);
@@ -944,6 +949,12 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   }
 
   Stmt copy_stmt = Evaluate(call);
+  if (needs_mte_burst_guard) {
+    PrimExpr burst_in_range = mte_n_rows <= I(kAscendMTEMaxBurstCount);
+    Stmt burst_guard = Evaluate(
+        Call(DataType::Void(), tl::device_assert(), {burst_in_range}));
+    copy_stmt = SeqStmt({burst_guard, copy_stmt});
+  }
   if (!is_one(has_data) && !analyzer->CanProve(has_data)) {
     copy_stmt = IfThenElse(has_data, copy_stmt);
   }
