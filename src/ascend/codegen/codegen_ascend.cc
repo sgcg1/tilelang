@@ -1523,7 +1523,37 @@ void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallNode *op) {
       << "tl.ascend_copy_matrix_cc_to_ub expects exactly 26 arguments";
 
   PrintIndent();
-  stream << "asc_set_l0c_copy_nz_para(1, 0, 0);\n";
+  stream << "#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))\n";
+  PrintIndent();
+  stream << "if ((" << PrintExpr(op->args[14]) << " != 0) || ("
+         << PrintExpr(op->args[25]) << " != 0)) {\n";
+  PrintIndent();
+  stream << "  asc_set_l0c2gm_nz2nd(1, 0, 0);\n";
+  PrintIndent();
+  stream << "}\n";
+  EmitCApiCall_("asc_copy_l0c2ub",
+                {{op->args[0]},
+                 {op->args[1]},
+                 {op->args[3]},
+                 {op->args[4]},
+                 {op->args[5]},
+                 {op->args[6]},
+                 {op->args[9]},
+                 {op->args[10]},
+                 {op->args[11]},
+                 {op->args[12]},
+                 {op->args[13]},
+                 {op->args[14]},
+                 {op->args[15]},
+                 {op->args[16]},
+                 {op->args[17]},
+                 {op->args[19]},
+                 {op->args[20]},
+                 {op->args[22]},
+                 {op->args[24]},
+                 {op->args[25]}});
+  PrintIndent();
+  stream << "#else\n";
   EmitCApiCall_("asc_copy_l0c2ub",
                 {{op->args[0]},
                  {op->args[1]},
@@ -1540,6 +1570,8 @@ void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallNode *op) {
                  {op->args[14]},
                  {op->args[25]},
                  {op->args[9]}});
+  PrintIndent();
+  stream << "#endif\n";
 }
 
 void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallNode *op) {
@@ -1547,7 +1579,38 @@ void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallNode *op) {
       << "tl.ascend_copy_matrix_cc_to_gm expects exactly 25 arguments";
 
   PrintIndent();
-  stream << "asc_set_l0c_copy_nz_para(1, 0, 0);\n";
+  stream << "#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))\n";
+  PrintIndent();
+  stream << "if ((" << PrintExpr(op->args[13]) << " != 0) || ("
+         << PrintExpr(op->args[24]) << " != 0)) {\n";
+  PrintIndent();
+  stream << "  asc_set_l0c2gm_nz2nd(1, 0, 0);\n";
+  PrintIndent();
+  stream << "}\n";
+  EmitCApiCall_("asc_copy_l0c2gm",
+                {{op->args[0]},
+                 {op->args[1]},
+                 {op->args[3]},
+                 {op->args[4]},
+                 {op->args[5]},
+                 {op->args[6]},
+                 {op->args[7]},
+                 {op->args[8]},
+                 {op->args[9]},
+                 {op->args[10]},
+                 {op->args[11]},
+                 {op->args[12]},
+                 {op->args[13]},
+                 {op->args[14]},
+                 {op->args[15]},
+                 {op->args[16]},
+                 {op->args[18]},
+                 {op->args[19]},
+                 {op->args[21]},
+                 {op->args[23]},
+                 {op->args[24]}});
+  PrintIndent();
+  stream << "#else\n";
   EmitCApiCall_("asc_copy_l0c2gm",
                 {{op->args[0]},
                  {op->args[1]},
@@ -1563,6 +1626,8 @@ void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallNode *op) {
                  {op->args[13]},
                  {op->args[24]},
                  {op->args[8]}});
+  PrintIndent();
+  stream << "#endif\n";
 }
 
 void CodeGenTileLangAscend::EmitSetCopyPadValue_(const CallNode *op) {
