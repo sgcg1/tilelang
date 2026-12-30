@@ -34,7 +34,10 @@ def test_batched_nd2nz_descriptor(interleaved, dtype):
     assert f"asc_set_gm2l1_nz_para(4, 1, static_cast<uint16_t>(32), {32 * 128 * elem_bytes // 32});" in source
     row_stride = (4 * 512 if interleaved else 512) * elem_bytes
     batch_stride = (512 if interleaved else 24 * 512) * elem_bytes
-    assert f", {row_stride}, static_cast<asc_load_l2_cache_mode>(0), 24, 128, {batch_stride}, 0);" in source
+    assert (
+        f", {row_stride}, static_cast<tilelang_ascend_gm2l1_l2_cache_mode_t>(0), "
+        f"24, 128, {batch_stride}, 0);"
+    ) in source
 
 
 def test_batched_nd2nz_matrix_tail_padding():

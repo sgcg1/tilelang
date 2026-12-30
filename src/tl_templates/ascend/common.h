@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdio.h>
+#include <stdint.h>
 
 // clang-format off
 // acl/acl.h must come after the simt_api headers: acl_rt.h defines
@@ -23,6 +24,15 @@
 typedef unsigned int uint;
 typedef unsigned char uchar;
 typedef unsigned short ushort;
+
+// CANN 9.2 on Ascend 960 exposes the GM->L1 cache-control parameter as a
+// raw uint8_t. Ascend 950 keeps the typed enum used by the other DMA APIs.
+// Keep this compatibility local to the GM->L1 code-generation call site.
+#if (__NPU_ARCH__ == 9201)
+using tilelang_ascend_gm2l1_l2_cache_mode_t = uint8_t;
+#else
+using tilelang_ascend_gm2l1_l2_cache_mode_t = asc_load_l2_cache_mode;
+#endif
 
 #define TILELANG_CHECK(stmt)                                                   \
   do {                                                                         \
