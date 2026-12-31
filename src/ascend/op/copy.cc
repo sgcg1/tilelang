@@ -23,6 +23,8 @@
 #include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +37,29 @@ using namespace tirx;
 namespace ascend {
 
 namespace {
+
+std::optional<int64_t> GetAscendMTEBurstLimit(Target target) {
+  std::string arch;
+  if (target.defined()) {
+    for (const char *attr_name : {"arch", "mcpu"}) {
+      auto attr = target->GetAttr<ffi::String>(attr_name);
+      if (attr.has_value()) {
+        arch = std::string(attr.value());
+        break;
+      }
+    }
+  }
+  if (arch.empty()) {
+    const char *env_arch = std::getenv("ASCEND_NPU_ARCH");
+    arch = env_arch == nullptr ? "dav-3510" : env_arch;
+  }
+
+  if (arch == "dav-9201" || arch == "dav-9202" || arch == "dav-920r1" ||
+      arch == "dav-920r2") {
+    return kAscendA6MTEMaxBurstCount;
+  }
+  return std::nullopt;
+}
 
 bool IsDMACopy(const CopyNode &op) {
   return GetDMAPath(op.src, op.dst) != DMAPath::kNone;
@@ -453,12 +478,16 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   PrimExpr call;
   PrimExpr mte_n_rows;
+  std::optional<int64_t> mte_burst_limit;
   bool needs_mte_burst_guard = false;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
-    MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
+    mte_burst_limit = GetAscendMTEBurstLimit(T.target);
+    MTECopy2D plan =
+        PlanMTECopy(src_region, dst_region, analyzer, mte_burst_limit);
     mte_n_rows = plan.n_rows;
-    needs_mte_burst_guard =
-        !analyzer->CanProve(plan.n_rows <= I(kAscendMTEMaxBurstCount));
+    needs_mte_burst_guard = mte_burst_limit.has_value() &&
+                            !analyzer->CanProve(
+                                plan.n_rows <= I(mte_burst_limit.value()));
 
     PrimExpr plan_row_bytes =
         AscendMTEBytesFromElements(plan.row_elems, elem_bits);
@@ -949,8 +978,8 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   }
 
   Stmt copy_stmt = Evaluate(call);
-  if (needs_mte_burst_guard) {
-    PrimExpr burst_in_range = mte_n_rows <= I(kAscendMTEMaxBurstCount);
+  if (needs_mte_burst_guard && mte_burst_limit.has_value()) {
+    PrimExpr burst_in_range = mte_n_rows <= I(mte_burst_limit.value());
     Stmt burst_guard = Evaluate(
         Call(DataType::Void(), tl::device_assert(), {burst_in_range}));
     copy_stmt = SeqStmt({burst_guard, copy_stmt});

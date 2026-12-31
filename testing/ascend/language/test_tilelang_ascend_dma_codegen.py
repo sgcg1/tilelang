@@ -31,3 +31,35 @@ def test_mte_copy_hoists_let_bindings_before_calls():
         call_end = source.index(");", call_start)
         call = source[call_start:call_end]
         assert not re.search(r"\bint(?:32|64)_t\s+\w+\s*=", call), source
+
+
+def _call_arguments(source, call_name):
+    start = source.index(call_name) + len(call_name)
+    assert source[start] == "("
+    depth = 0
+    begin = start + 1
+    args = []
+    for index in range(begin, len(source)):
+        char = source[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                args.append(source[begin:index].strip())
+                return args
+            depth -= 1
+        elif char == "," and depth == 0:
+            args.append(source[begin:index].strip())
+            begin = index + 1
+    raise AssertionError(f"unterminated call: {call_name}")
+
+
+def test_mte2_mte3_codegen_contract_preserves_a6_argument_order():
+    source = tilelang.lower(runtime_divisor_copy(), target="ascend").kernel_source
+    mte2 = _call_arguments(source, "asc_copy_gm2ub_align")
+    mte3 = _call_arguments(source, "asc_copy_ub2gm_align")
+
+    assert len(mte2) == 10
+    assert len(mte3) == 7
+    assert "asc_load_l2_cache_mode" in mte2[7]
+    assert "asc_store_l2_cache_mode" in mte3[4]

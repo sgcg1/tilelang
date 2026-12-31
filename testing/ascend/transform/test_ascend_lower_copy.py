@@ -26,7 +26,19 @@ def _region(buffer, extents=None, mins=None):
     )
 
 
-def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings=None, wrap=None, normalize=False, **kwargs):
+def _lower(
+    src,
+    dst,
+    src_region=None,
+    dst_region=None,
+    *,
+    layouts=None,
+    bindings=None,
+    wrap=None,
+    normalize=False,
+    target_spec="ascend",
+    **kwargs,
+):
     copy = T.copy(src_region if src_region is not None else src, dst_region if dst_region is not None else dst, **kwargs)
     buffers = [src, dst]
     for buffer in layouts or {}:
@@ -43,7 +55,7 @@ def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings
         alloc_buffers=[b for b in buffers if b.scope() != "global"],
         annotations={"layout_map": layouts or {}, "tl.l0_sf_bindings": bindings or {}},
     )
-    target = tvm.target.Target("ascend")
+    target = tvm.target.Target(target_spec)
     body = tirx.SBlockRealize([], True, root)
     params = [b.data for b in globals_]
     params += tirx.analysis.undefined_vars(body, params)
@@ -184,14 +196,56 @@ def test_mte_burst_count_uint16_limit(rows, valid, store):
     src = tirx.decl_buffer((rows, 32), "uint8", name="src", strides=(32, 1), scope="shared.dyn" if store else "global")
     dst = tirx.decl_buffer((rows, 32), "uint8", name="dst", strides=(32, 1), scope="global" if store else "shared.dyn")
     if valid:
-        after = _lower(src, dst, _region(src, [rows, 1]), _region(dst, [rows, 1]))
+        after = _lower(
+            src,
+            dst,
+            _region(src, [rows, 1]),
+            _region(dst, [rows, 1]),
+            target_spec="ascend -arch=dav-9201",
+        )
         symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
         (copy,) = calls(after, symbol)
         assert int(copy.args[3]) == rows
         assert not calls(after, "tl.device_assert")
     else:
-        with pytest.raises(tvm.error.InternalError, match="n_burst exceeds the uint16_t limit"):
-            _lower(src, dst, _region(src, [rows, 1]), _region(dst, [rows, 1]))
+        with pytest.raises(tvm.error.InternalError, match="n_burst exceeds the target limit"):
+            _lower(
+                src,
+                dst,
+                _region(src, [rows, 1]),
+                _region(dst, [rows, 1]),
+                target_spec="ascend -arch=dav-9201",
+            )
+
+
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+def test_mte_burst_count_a5_target_keeps_wide_api(store):
+    rows = 65536
+    src = tirx.decl_buffer(
+        (rows, 32),
+        "uint8",
+        name="src",
+        strides=(32, 1),
+        scope="shared.dyn" if store else "global",
+    )
+    dst = tirx.decl_buffer(
+        (rows, 32),
+        "uint8",
+        name="dst",
+        strides=(32, 1),
+        scope="global" if store else "shared.dyn",
+    )
+    after = _lower(
+        src,
+        dst,
+        _region(src, [rows, 1]),
+        _region(dst, [rows, 1]),
+        target_spec="ascend -arch=dav-3510",
+    )
+    symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
+    (copy,) = calls(after, symbol)
+    assert int(copy.args[3]) == rows
+    assert not calls(after, "tl.device_assert")
 
 
 @pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
@@ -199,7 +253,13 @@ def test_dynamic_mte_burst_count_emits_runtime_guard(store):
     rows = tirx.Var("rows", "int32")
     src = tirx.decl_buffer((rows, 32), "uint8", name="src", strides=(32, 1), scope="shared.dyn" if store else "global")
     dst = tirx.decl_buffer((rows, 32), "uint8", name="dst", strides=(32, 1), scope="global" if store else "shared.dyn")
-    after = _lower(src, dst, _region(src, [rows, 1]), _region(dst, [rows, 1]))
+    after = _lower(
+        src,
+        dst,
+        _region(src, [rows, 1]),
+        _region(dst, [rows, 1]),
+        target_spec="ascend -arch=dav-9201",
+    )
     symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
     assert len(calls(after, symbol)) == 1
     (guard,) = calls(after, "tl.device_assert")

@@ -277,6 +277,11 @@ TVM_DLL const Op &ascend_cross_core_wait_flag();
  * leftPadding, rightPadding, dataSelect, l2CacheCtl,
  * burstSrcStride, burstDstStride)
  *
+ * CodeGen maps this to the A6 10-argument asc_copy_gm2ub_align overload.
+ * For dav-9201/dav-9202, nBurst is uint16_t and must be in [1, 65535].
+ * l2CacheCtl selects asc_load_l2_cache_mode. The source and destination
+ * strides are emitted in that order and are measured in bytes.
+ *
  */
 TVM_DLL const Op &ascend_copy_gm_to_ubuf();
 
@@ -297,6 +302,11 @@ TVM_DLL const Op &ascend_set_copy_pad_value();
  *
  * ascend_copy_ubuf_to_gm(dst, src, sid, burst_num, burst_len, l2_cache_ctl,
  * burst_dst_stride, burst_src_stride)
+ *
+ * CodeGen maps this to the A6 7-argument asc_copy_ub2gm_align overload.
+ * For dav-9201/dav-9202, burst_num is uint16_t and must be in [1, 65535].
+ * l2_cache_ctl selects asc_store_l2_cache_mode. The destination stride is
+ * emitted before the source stride and both are measured in bytes.
  *
  */
 TVM_DLL const Op &ascend_copy_ubuf_to_gm();

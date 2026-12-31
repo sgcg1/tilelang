@@ -28,7 +28,10 @@ namespace tl {
 
 using namespace tirx;
 
-inline constexpr int64_t kAscendMTEMaxBurstCount = 65535;
+// Ascend 960 (dav-9201/dav-9202) encodes GM<->UB n_burst as uint16_t.
+// Keep the limit separate from the planner so A5 targets can retain their
+// wider C API once the target architecture is known.
+inline constexpr int64_t kAscendA6MTEMaxBurstCount = 65535;
 
 /// Convert a logical element count into the byte count used by MTE copy
 /// descriptors. Sub-byte dtypes such as float4_e2m1fn are packed in Ascend
@@ -360,7 +363,8 @@ struct MTECopy2D {
 /// sequences with constant row strides.
 inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
                              const StridedLayout &dst_raw,
-                             arith::Analyzer *analyzer) {
+                             arith::Analyzer *analyzer,
+                             std::optional<int64_t> max_burst_count) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
 
   // 1. Coalesce both sides independently
@@ -439,10 +443,13 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
   // A6's GM<->UB MTE descriptors encode the burst count as uint16_t.  Reject
   // statically provable overflows here instead of letting the C API silently
   // truncate 65536 to zero (or 65537 to one).  Dynamic counts are guarded by
-  // LowerDMACopy after this planner returns.
-  ICHECK(!analyzer->CanProve(n_rows > I(kAscendMTEMaxBurstCount)))
-      << "Ascend GM<->UB DMA n_burst exceeds the uint16_t limit of "
-      << kAscendMTEMaxBurstCount << ": " << n_rows;
+  // LowerDMACopy after this planner returns. A5 keeps its wider API by passing
+  // no limit.
+  if (max_burst_count.has_value()) {
+    ICHECK(!analyzer->CanProve(n_rows > I(max_burst_count.value())))
+        << "Ascend GM<->UB DMA n_burst exceeds the target limit of "
+        << max_burst_count.value() << ": " << n_rows;
+  }
 
   // A packed sub-byte row must contain a whole number of bytes. Otherwise MTE
   // rounds every row up and can overrun the packed destination.
