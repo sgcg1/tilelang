@@ -36,7 +36,7 @@ def _lower(
     bindings=None,
     wrap=None,
     normalize=False,
-    target_spec="ascend",
+    target_spec=None,
     **kwargs,
 ):
     copy = T.copy(src_region if src_region is not None else src, dst_region if dst_region is not None else dst, **kwargs)
@@ -55,7 +55,7 @@ def _lower(
         alloc_buffers=[b for b in buffers if b.scope() != "global"],
         annotations={"layout_map": layouts or {}, "tl.l0_sf_bindings": bindings or {}},
     )
-    target = tvm.target.Target(target_spec)
+    target = tvm.target.Target(target_spec or {"kind": "ascend"})
     body = tirx.SBlockRealize([], True, root)
     params = [b.data for b in globals_]
     params += tirx.analysis.undefined_vars(body, params)
@@ -201,7 +201,7 @@ def test_mte_burst_count_uint16_limit(rows, valid, store):
             dst,
             _region(src, [rows, 1]),
             _region(dst, [rows, 1]),
-            target_spec="ascend -arch=dav-9201",
+            target_spec={"kind": "ascend", "arch": "dav-9201"},
         )
         symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
         (copy,) = calls(after, symbol)
@@ -214,7 +214,7 @@ def test_mte_burst_count_uint16_limit(rows, valid, store):
                 dst,
                 _region(src, [rows, 1]),
                 _region(dst, [rows, 1]),
-                target_spec="ascend -arch=dav-9201",
+                target_spec={"kind": "ascend", "arch": "dav-9201"},
             )
 
 
@@ -240,7 +240,7 @@ def test_mte_burst_count_a5_target_keeps_wide_api(store):
         dst,
         _region(src, [rows, 1]),
         _region(dst, [rows, 1]),
-        target_spec="ascend -arch=dav-3510",
+        target_spec={"kind": "ascend", "arch": "dav-3510"},
     )
     symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
     (copy,) = calls(after, symbol)
@@ -258,7 +258,7 @@ def test_dynamic_mte_burst_count_emits_runtime_guard(store):
         dst,
         _region(src, [rows, 1]),
         _region(dst, [rows, 1]),
-        target_spec="ascend -arch=dav-9201",
+        target_spec={"kind": "ascend", "arch": "dav-9201"},
     )
     symbol = "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf"
     assert len(calls(after, symbol)) == 1
